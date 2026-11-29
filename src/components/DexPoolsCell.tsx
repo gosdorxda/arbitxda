@@ -513,13 +513,13 @@ function cowSwapUrl(contract: string, buyToken: string): string {
   return `https://swap.cow.fi/#/1/swap/${contract}/${buyToken}`;
 }
 
-function ExtLink({ href, title, children }: { href: string; title?: string; children: ReactNode }) {
+function ExtLink({ href, title, children, className }: { href: string; title?: string; children: ReactNode; className?: string }) {
   return (
     <a
       href={href}
       target="_blank"
       rel="noopener noreferrer"
-      className="dex-pop-link"
+      className={className ? `dex-pop-link ${className}` : "dex-pop-link"}
       title={title ?? href}
       onClick={(event) => event.stopPropagation()}
     >
@@ -697,6 +697,17 @@ function DexLogo({ dex }: { dex: DexId }) {
       loading="lazy"
       onError={() => setBroken(true)}
     />
+  );
+}
+
+function DexNameLink({ dex, href, title }: { dex: DexId; href: string; title?: string }) {
+  const label = DEX_LABELS[dex];
+  const ver = DEX_VER[dex];
+  return (
+    <ExtLink href={href} title={title ?? label} className={`dex-row-dex dex-${dex}`}>
+      <DexLogo dex={dex} />
+      {ver ? <span className="dex-pill-ver">{ver}</span> : null}
+    </ExtLink>
   );
 }
 
@@ -1145,7 +1156,7 @@ export function DexTooltip({
         <table className="dex-pop-table">
           <thead>
             <tr>
-              {showDexCol("dex") ? <th>DEX</th> : null}
+              {showDexCol("dex") ? <th className="dex-pop-dexcell">DEX</th> : null}
               {showDexCol("pair") ? <th>Pair</th> : null}
               {showDexCol("pool") ? <th>Pool</th> : null}
               {showDexCol("fee") ? <th className="num">Fee</th> : null}
@@ -1170,10 +1181,8 @@ export function DexTooltip({
               return (
                 <tr key={key} className={rowClass(p)}>
                   {showDexCol("dex") ? (
-                    <td>
-                      <ExtLink href={dexPoolUrl(p, result.chain)} title={`Buka pool di ${DEX_LABELS[p.dex]}`}>
-                        {DEX_LABELS[p.dex]} ↗
-                      </ExtLink>
+                    <td className="dex-pop-dexcell">
+                      <DexNameLink dex={p.dex} href={dexPoolUrl(p, result.chain)} />
                     </td>
                   ) : null}
                   {showDexCol("pair") ? (
@@ -1262,10 +1271,8 @@ export function DexTooltip({
                 }
               >
                 {showDexCol("dex") ? (
-                  <td>
-                    <ExtLink href={cowSwapUrl(result.contract, result.cow.buyToken)} title="Buka swap di CoW Swap">
-                      CoW ↗
-                    </ExtLink>
+                  <td className="dex-pop-dexcell">
+                    <DexNameLink dex="cow" href={cowSwapUrl(result.contract, result.cow.buyToken)} />
                   </td>
                 ) : null}
                 {showDexCol("pair") ? (
@@ -1324,7 +1331,7 @@ function DexPoolTableSkeleton() {
       <thead>
         <tr>
           {shown.map((c) => (
-            <th key={c.id} className={c.id === "fee" || c.id === "reserve" || c.id === "liq" || c.id === "price" ? "num" : undefined}>
+            <th key={c.id} className={c.id === "fee" || c.id === "reserve" || c.id === "liq" || c.id === "price" ? "num" : c.id === "dex" ? "dex-pop-dexcell" : undefined}>
               {c.label}
             </th>
           ))}
@@ -1336,7 +1343,7 @@ function DexPoolTableSkeleton() {
             {shown.map((c) => (
               <td
                 key={c.id}
-                className={c.id === "fee" || c.id === "reserve" || c.id === "liq" || c.id === "price" ? "num" : undefined}
+                className={c.id === "fee" || c.id === "reserve" || c.id === "liq" || c.id === "price" ? "num" : c.id === "dex" ? "dex-pop-dexcell" : undefined}
               >
                 <span className={`dex-skel ${c.id === "pool" || c.id === "pair" ? "is-lg" : "is-md"}`} />
               </td>
@@ -1390,7 +1397,21 @@ export const DexPoolsCell = memo(function DexPoolsCell({
       if (e.key === "Escape") setOpen(false);
     };
     window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
+    const html = document.documentElement;
+    const body = document.body;
+    const tickers = document.querySelector(".tickers-scroll");
+    const prevHtml = html.style.overflow;
+    const prevBody = body.style.overflow;
+    const prevTickers = tickers instanceof HTMLElement ? tickers.style.overflow : null;
+    html.style.overflow = "hidden";
+    body.style.overflow = "hidden";
+    if (tickers instanceof HTMLElement) tickers.style.overflow = "hidden";
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      html.style.overflow = prevHtml;
+      body.style.overflow = prevBody;
+      if (tickers instanceof HTMLElement) tickers.style.overflow = prevTickers ?? "";
+    };
   }, [open]);
 
   const extraCount = Math.max(0, tabs.length - 1);

@@ -1751,7 +1751,7 @@ html[data-theme="light"] .compare-contract.is-native {
 .dex-pools-modal-backdrop {
   position: fixed;
   inset: 0;
-  z-index: 90;
+  z-index: 300;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -1761,8 +1761,10 @@ html[data-theme="light"] .compare-contract.is-native {
 .dex-pools-modal {
   display: flex;
   flex-direction: column;
+  flex-shrink: 0;
   width: min(1100px, 96vw);
   height: min(760px, 92vh);
+  max-height: calc(100dvh - 2rem);
   overflow: hidden;
   border: 1px solid var(--border);
   border-radius: 12px;
@@ -1819,8 +1821,8 @@ html[data-theme="light"] .compare-contract.is-native {
   padding: 4px 16px 16px;
 }
 .dex-pools-modal .dex-pop-db {
-  flex: 0 1 auto;
-  min-height: 8.5rem;
+  flex: 0 0 auto;
+  min-height: 0;
   max-height: 16rem;
   overflow: auto;
   border-color: var(--border-strong);
@@ -2432,22 +2434,51 @@ html[data-theme="light"] .compare-contract.is-native {
   font-size: 12px;
 }
 
-/* Logo kecil di sel DEX pada tabel pool (tooltip + /pool). */
-.dex-row-dex { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
-.dex-row-dex .dex-logo { flex: none; width: 16px; height: 16px; object-fit: contain; }
+/* Logo + tag versi di kolom DEX (tabel pool modal), ringkas seperti pill. */
+.dex-pop-table th.dex-pop-dexcell,
+.dex-pop-table td.dex-pop-dexcell {
+  width: 1%;
+  padding-left: 8px;
+  padding-right: 6px;
+}
+.dex-row-dex {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  color: var(--foreground);
+  white-space: nowrap;
+  line-height: 1;
+}
+.dex-pop-link.dex-row-dex:hover,
+.dex-pop-link.dex-row-dex:focus-visible {
+  text-decoration: none;
+  opacity: 0.8;
+}
+.dex-row-dex .dex-logo { flex: none; width: 14px; height: 14px; object-fit: contain; }
 .dex-row-dex .dex-logo-cow { border-radius: 50%; }
 .dex-row-dex .dex-logo-fallback {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 16px;
-  height: 16px;
+  width: 14px;
+  height: 14px;
   border-radius: 50%;
   background: var(--border-strong);
   color: var(--foreground);
-  font-size: 9px;
+  font-size: 8px;
   font-weight: 700;
 }
+.dex-row-dex .dex-pill-ver { font-size: 8px; font-weight: 400; line-height: 1; letter-spacing: 0.02em; }
+.dex-row-dex.dex-univ2 .dex-pill-ver,
+.dex-row-dex.dex-univ3 .dex-pill-ver,
+.dex-row-dex.dex-univ4 .dex-pill-ver { color: #f472b6; }
+.dex-row-dex.dex-pancakev2 .dex-pill-ver,
+.dex-row-dex.dex-pancakev3 .dex-pill-ver { color: #f0b90b; }
+.dex-row-dex.dex-thena .dex-pill-ver,
+.dex-row-dex.dex-thenafusion .dex-pill-ver,
+.dex-row-dex.dex-thenav3 .dex-pill-ver { color: #c084fc; }
+.dex-row-dex.dex-quickswapv2 .dex-pill-ver,
+.dex-row-dex.dex-quickswapv3 .dex-pill-ver { color: #60a5fa; }
 
 /* DEX Pools: badge per pool (logo + versi), detail pool terpilih di bawahnya */
 .dexp-chips-body { padding: 8px; }
@@ -2531,7 +2562,7 @@ html[data-theme="light"] .compare-contract.is-native {
 .dex-swap-backdrop {
   position: fixed;
   inset: 0;
-  z-index: 200;
+  z-index: 320;
   display: flex;
   align-items: center;
   justify-content: center;
