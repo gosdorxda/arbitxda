@@ -3,14 +3,17 @@
 import { useMemo, useState } from "react";
 import { AppHeader } from "@/components/AppHeader";
 import { DexTooltip, useDexPools, type DexTarget } from "@/components/DexPoolsCell";
+import { PoolDbSummary } from "@/components/PoolDbSummary";
 import { isValidDexAddress } from "@/lib/dex-pools-types";
+import { useOrderBook } from "@/components/OrderBookModal";
 
-type ChainOption = { key: "ERC20" | "BEP20" | "SOL"; label: string };
+type ChainOption = { key: "ERC20" | "BEP20" | "SOL" | "POLYGON"; label: string };
 
 const CHAINS: ChainOption[] = [
   { key: "ERC20", label: "Ethereum" },
   { key: "BEP20", label: "BSC" },
   { key: "SOL", label: "Solana" },
+  { key: "POLYGON", label: "Polygon" },
 ];
 
 const FIELD =
@@ -38,17 +41,20 @@ function parseLines(text: string, chain: string): { entries: Entry[]; invalid: s
   return { entries, invalid };
 }
 
+
 function PoolBlock({
   entry,
-  symbolLabel,
   lookup,
+  nonce,
+  openOrderBook,
 }: {
   entry: Entry;
-  symbolLabel: string;
   lookup: ReturnType<typeof useDexPools>;
+  nonce: number;
+  openOrderBook: (exchange: string, rawSymbol: string, label?: string) => Promise<void>;
 }) {
   const state = lookup.get(entry);
-  const label = entry.label || symbolLabel;
+  const label = entry.label;
   const chainName = CHAINS.find((c) => c.key === entry.chain)?.label ?? entry.chain;
   const target: DexTarget = { chain: entry.chain, contract: entry.contract, hintUsd: null };
   return (
@@ -84,17 +90,24 @@ function PoolBlock({
       ) : (
         <div className="pool-block-msg muted">–</div>
       )}
+      <PoolDbSummary
+        chain={entry.chain}
+        contract={entry.contract}
+        symbol={entry.label}
+        nonce={nonce}
+        openOrderBook={openOrderBook}
+      />
     </section>
   );
 }
 
 export function PoolPage() {
+  const { openOrderBook, orderBookModal } = useOrderBook();
   const [text, setText] = useState("");
   const [chain, setChain] = useState<ChainOption["key"]>("ERC20");
-  const [symbol, setSymbol] = useState("");
   const [targets, setTargets] = useState<Entry[]>([]);
-  const [symbolLabel, setSymbolLabel] = useState("");
   const [invalid, setInvalid] = useState<string[]>([]);
+  const [nonce, setNonce] = useState(0);
 
   const dexTargets = useMemo<DexTarget[]>(
     () => targets.map((t) => ({ chain: t.chain, contract: t.contract, hintUsd: null })),
@@ -105,8 +118,8 @@ export function PoolPage() {
   const run = () => {
     const { entries, invalid: bad } = parseLines(text, chain);
     setInvalid(bad);
-    setSymbolLabel(symbol.trim());
     setTargets(entries);
+    setNonce((n) => n + 1);
     // cek ulang kontrak yang sama (paksa data baru)
     for (const e of entries) lookup.refresh({ chain: e.chain, contract: e.contract, hintUsd: null });
   };
@@ -116,61 +129,52 @@ export function PoolPage() {
   return (
     <div className="app-shell flex h-dvh min-h-0 flex-col overflow-hidden bg-background">
       <AppHeader current="pool" />
-      <main className="min-h-0 flex-1 overflow-auto px-4 py-4 sm:px-5">
+      <main className="pool-main min-h-0 flex-1 overflow-auto px-4 py-4 sm:px-5">
         <div className="mx-auto flex max-w-[1200px] flex-col gap-4">
           <div className="pool-form">
-            <div className="flex flex-wrap items-end gap-3">
-              <label className="block">
-                <span className="muted mb-1 block text-[10px] uppercase tracking-wide">Chain</span>
-                <select
-                  value={chain}
-                  onChange={(e) => setChain(e.target.value as ChainOption["key"])}
-                  className={`${FIELD} h-8`}
-                >
-                  {CHAINS.map((c) => (
-                    <option key={c.key} value={c.key}>
-                      {c.label}
-                    </option>
-                  ))}
-                </select>
-              </label>
-              <label className="block min-w-[10rem]">
-                <span className="muted mb-1 block text-[10px] uppercase tracking-wide">Simbol (opsional)</span>
-                <input
-                  value={symbol}
-                  onChange={(e) => setSymbol(e.target.value)}
-                  placeholder="mis. BIO"
-                  className={`${FIELD} h-8 w-full`}
-                />
-              </label>
-              <button type="button" className="btn-primary" onClick={run} disabled={!text.trim()}>
-                Cek
-              </button>
-              {targets.length > 0 ? (
-                <span className="muted text-[12px]">
-                  {done}/{total} selesai
-                </span>
-              ) : null}
-            </div>
-            <label className="mt-3 block">
-              <span className="muted mb-1 block text-[10px] uppercase tracking-wide">
-                Kontrak (satu per baris; boleh ditambah label setelah spasi)
-              </span>
+            <div className="pool-form-row">
+              <select
+                value={chain}
+                onChange={(e) => setChain(e.target.value as ChainOption["key"])}
+                className={`${FIELD} pool-form-chain`}
+                aria-label="Chain"
+              >
+                {CHAINS.map((c) => (
+                  <option key={c.key} value={c.key}>
+                    {c.label}
+                  </option>
+                ))}
+              </select>
               <textarea
                 value={text}
                 onChange={(e) => setText(e.target.value)}
                 onKeyDown={(e) => {
-                  if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) run();
+                  if (e.key === "Enter" && !e.shiftKey) {
+                    e.preventDefault();
+                    run();
+                  }
                 }}
-                rows={5}
+                rows={1}
                 spellCheck={false}
-                placeholder={chain === "SOL" ? "Mint Solana, satu per baris" : "0x…, satu per baris"}
-                className={`${FIELD} w-full py-2 font-mono`}
+                aria-label="Kontrak"
+                placeholder={
+                  chain === "SOL"
+                    ? "Mint Solana (pisah dengan koma / Shift+Enter; boleh label setelah spasi)"
+                    : "0x… (pisah dengan koma / Shift+Enter; boleh label setelah spasi)"
+                }
+                className={`${FIELD} pool-form-input font-mono`}
               />
-            </label>
+              <button type="button" className="btn-primary pool-form-btn" onClick={run} disabled={!text.trim()}>
+                Cek
+              </button>
+              {targets.length > 0 ? (
+                <span className="muted pool-form-progress">
+                  {done}/{total} selesai
+                </span>
+              ) : null}
+            </div>
             <p className="muted mt-2 text-[11px]">
-              Detail sama dengan tooltip DEX Pools. Ethereum/BSC butuh ETH_RPC_URL / BSC_RPC_URL di .env; Solana tanpa RPC.
-              Ctrl+Enter = Cek.
+              Enter = Cek · Shift+Enter = baris baru. Ethereum/BSC/Polygon butuh ETH_RPC_URL / BSC_RPC_URL / POLYGON_RPC_URL di .env; Solana tanpa RPC.
             </p>
             {invalid.length > 0 ? (
               <p className="down mt-2 text-[12px]">
@@ -184,12 +188,19 @@ export function PoolPage() {
           ) : (
             <div className="flex flex-col gap-4">
               {targets.map((t) => (
-                <PoolBlock key={`${t.chain}|${t.contract}`} entry={t} symbolLabel={symbolLabel} lookup={lookup} />
+                <PoolBlock
+                  key={`${t.chain}|${t.contract}`}
+                  entry={t}
+                  lookup={lookup}
+                  nonce={nonce}
+                  openOrderBook={openOrderBook}
+                />
               ))}
             </div>
           )}
         </div>
       </main>
+      {orderBookModal}
     </div>
   );
 }

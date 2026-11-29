@@ -9,7 +9,16 @@ export type DexId =
   | "pancakev2"
   | "pancakev3"
   | "raydium"
-  | "orca";
+  | "orca"
+  | "univ4"
+  | "curve"
+  | "thena"
+  | "thenafusion"
+  | "thenav3"
+  | "biswap"
+  | "meteora"
+  | "quickswapv2"
+  | "quickswapv3";
 
 export const DEX_LABELS: Record<DexId, string> = {
   univ2: "Uni V2",
@@ -21,6 +30,15 @@ export const DEX_LABELS: Record<DexId, string> = {
   pancakev3: "Pancake V3",
   raydium: "Raydium",
   orca: "Orca",
+  univ4: "Uni V4",
+  curve: "Curve",
+  thena: "THENA",
+  thenafusion: "THENA Fusion",
+  thenav3: "THENA V3",
+  biswap: "Biswap",
+  meteora: "Meteora",
+  quickswapv2: "QuickSwap V2",
+  quickswapv3: "QuickSwap V3",
 };
 
 export type DexPoolInfo = {
@@ -52,6 +70,12 @@ export type DexPoolInfo = {
   impactPct: number | null;
   untradeable: boolean;
   note?: string;
+  /** Uniswap V4: PoolKey (pool = poolId bytes32). */
+  v4Key?: { currency0: string; currency1: string; fee: number; tickSpacing: number; hooks: string };
+  /** THENA classic (Solidly): pair stable (true) / volatile (false). */
+  stable?: boolean;
+  /** Curve: index koin token (i) & base (j) di pool, uint = get_dy(uint256,...) (cryptoswap) vs int128 (stableswap). */
+  curveIdx?: { i: number; j: number; uint: boolean };
 };
 
 export type DexCowInfo = {
@@ -130,14 +154,21 @@ export function summarizeMid(pools: DexPoolInfo[]): { best: DexPoolInfo | null; 
 // ---------- simulasi beli/jual (on-demand dari tooltip) ----------
 
 export type DexSimSide = "buy" | "sell";
+/** Satuan input simulasi jual: USD (perilaku lama) atau jumlah token. Beli selalu USD. */
+export type DexSimAmountUnit = "usd" | "token";
 
 export type DexSimRow = {
   /** Harga eksekusi riil (USD per token) untuk ukuran simulasi. */
   execUsd: number | null;
   /** Price impact % (positif = lebih buruk) vs quote 1/100 ukuran. */
   impactPct: number | null;
-  /** Jual: USD diterima; Beli: jumlah token diterima. */
+  /** Jual mode USD: USD diterima. Beli: jumlah token diterima. Jual mode token: USD diterima (kalau ada). */
   result: number | null;
+  /** Jual: jumlah base/quote pool yang diterima (USDT/WETH/WBNB, dll.). */
+  outAmount?: number | null;
+  outSymbol?: string | null;
+  /** Nilai USD dari outAmount, kalau harga base diketahui. */
+  outUsd?: number | null;
   note?: string;
 };
 
@@ -146,6 +177,9 @@ export type DexSimResult = {
   contract: string;
   side: DexSimSide;
   amountUsd: number;
+  /** Input yang diminta user (USD atau jumlah token). */
+  amount: number;
+  amountUnit: DexSimAmountUnit;
   resultUnit: "USD" | "TOKEN";
   /** Key = dexPoolKey(pool). */
   rows: Record<string, DexSimRow>;
@@ -159,6 +193,32 @@ export type DexSimResponse =
   | { ok: true; sim: DexSimResult; cached: boolean }
   | { ok: false; code: "no-rpc" | "unsupported-chain" | "bad-request" | "error"; error: string };
 
+/** Ubah jumlah token manusia ke satuan raw pakai desimal token (tanpa konversi USD). */
+export function tokenAmountToRaw(amount: number | string, decimals: number): bigint {
+  if (!Number.isFinite(decimals) || decimals < 0 || decimals > 36) return BigInt(0);
+  let s: string;
+  if (typeof amount === "number") {
+    if (!Number.isFinite(amount) || amount <= 0) return BigInt(0);
+    const raw = String(amount);
+    s = /e/i.test(raw)
+      ? amount.toLocaleString("en-US", { useGrouping: false, maximumFractionDigits: Math.min(decimals, 18) })
+      : raw;
+  } else {
+    s = amount.trim().replace(",", ".");
+  }
+  if (!/^(?:\d+)(?:\.\d*)?$/.test(s) && !/^\.\d+$/.test(s)) return BigInt(0);
+  const neg = s.startsWith("-");
+  if (neg) return BigInt(0);
+  const [intPart, frac = ""] = s.split(".");
+  const fracPadded = (frac + "0".repeat(decimals)).slice(0, decimals);
+  const whole = `${intPart || "0"}${fracPadded}`.replace(/^0+(?=\d)/, "") || "0";
+  try {
+    return BigInt(whole);
+  } catch {
+    return BigInt(0);
+  }
+}
+
 export const DEX_SIM_COW_KEY = "cow";
 
 export function dexPoolKey(p: Pick<DexPoolInfo, "dex" | "pool" | "pair">): string {
@@ -166,7 +226,7 @@ export function dexPoolKey(p: Pick<DexPoolInfo, "dex" | "pool" | "pair">): strin
 }
 
 /** Label chain (hasil shortChainLabel) yang punya detektor. */
-export const DEX_SUPPORTED_CHAINS = ["ERC20", "BEP20", "SOL"] as const;
+export const DEX_SUPPORTED_CHAINS = ["ERC20", "BEP20", "SOL", "POLYGON"] as const;
 
 export const EVM_ADDRESS_RE = /^0x[0-9a-fA-F]{40}$/;
 export const SOLANA_MINT_RE = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;

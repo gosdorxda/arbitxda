@@ -45,6 +45,9 @@ const V3_IFACE = new Interface([
   "function exactInputSingle((address tokenIn,address tokenOut,uint24 fee,address recipient,uint256 amountIn,uint256 amountOutMinimum,uint160 sqrtPriceLimitX96) params) payable returns (uint256 amountOut)",
   "function multicall(uint256 deadline, bytes[] data) payable returns (bytes[] results)",
 ]);
+const VAULT_IFACE = new Interface([
+  "function swap((bytes32 poolId,uint8 kind,address assetIn,address assetOut,uint256 amount,bytes userData) singleSwap,(address sender,bool fromInternalBalance,address recipient,bool toInternalBalance) funds,uint256 limit,uint256 deadline) payable returns (uint256 amountCalculated)",
+]);
 /** USDT Ethereum mewajibkan allowance di-reset ke 0 sebelum diubah ke nilai lain. */
 const USDT_ETH = "0xdac17f958d2ee523a2206206994597c13d831ec7";
 const DEADLINE_SEC = 20 * 60;
@@ -195,6 +198,7 @@ function DexSwapModal({ params, onClose }: { params: DexSwapParams; onClose: () 
             pool: pool.pool,
             quoteToken: pool.quoteToken,
             feePct: pool.feePct,
+            poolId: pool.poolId ?? null,
             side,
             amount: value,
             owner: account,
@@ -214,7 +218,7 @@ function DexSwapModal({ params, onClose }: { params: DexSwapParams; onClose: () 
       }
     }, 450);
     return () => window.clearTimeout(timer);
-  }, [amount, side, account, chain, contract, pool.dex, pool.pool, pool.quoteToken, pool.feePct, refreshTick]);
+  }, [amount, side, account, chain, contract, pool.dex, pool.pool, pool.poolId, pool.quoteToken, pool.feePct, refreshTick]);
 
   const amountIn = quote ? BigInt(quote.amountInRaw) : null;
   const amountOut = quote ? BigInt(quote.amountOutRaw) : null;
@@ -235,6 +239,22 @@ function DexSwapModal({ params, onClose }: { params: DexSwapParams; onClose: () 
           min,
           [q.tokenIn.address, q.tokenOut.address],
           recipient,
+          deadline,
+        ]);
+      }
+      if (q.kind === "balancer") {
+        // Balancer V2: Vault.swap single pool, GIVEN_IN (kind 0); limit = minimal diterima.
+        return VAULT_IFACE.encodeFunctionData("swap", [
+          {
+            poolId: q.poolId,
+            kind: 0,
+            assetIn: q.tokenIn.address,
+            assetOut: q.tokenOut.address,
+            amount: BigInt(q.amountInRaw),
+            userData: "0x",
+          },
+          { sender: recipient, fromInternalBalance: false, recipient, toInternalBalance: false },
+          min,
           deadline,
         ]);
       }
@@ -464,12 +484,18 @@ function DexSwapModal({ params, onClose }: { params: DexSwapParams; onClose: () 
                   </td>
                 </tr>
                 <tr>
-                  <td>Router</td>
+                  <td>{quote.kind === "balancer" ? "Vault" : "Router"}</td>
                   <td className="num">
                     <a href={`${explorer}/address/${quote.router}`} target="_blank" rel="noopener noreferrer" className="dex-pop-link">
                       {shortAddr(quote.router)} ↗
                     </a>{" "}
-                    <span className="muted">{quote.kind === "v2" ? "swapExactTokensForTokens" : `exactInputSingle fee ${quote.fee}`}</span>
+                    <span className="muted">
+                      {quote.kind === "v2"
+                        ? "swapExactTokensForTokens"
+                        : quote.kind === "balancer"
+                          ? `Vault.swap (Balancer V2${pool.note ? ` · ${pool.note}` : ""})`
+                          : `exactInputSingle fee ${quote.fee}`}
+                    </span>
                   </td>
                 </tr>
               </tbody>

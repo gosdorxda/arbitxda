@@ -1,21 +1,32 @@
 /**
  * Deteksi pool DEX on-chain (server-only) untuk satu kontrak token.
- * Semua call EVM lewat RPC dari env (ETH_RPC_URL / <CHAIN>_RPC_URL) dan digabung pakai Multicall3.
+ * Semua call EVM lewat RPC dari env (ETH_RPC_URL / BSC_RPC_URL / POLYGON_RPC_URL) dan digabung pakai Multicall3.
  * Balancer: discovery lewat GraphQL resmi api-v3.balancer.fi lalu diverifikasi on-chain via Vault.
+ * Uniswap V4: probe PoolKey standar (tanpa hook) on-chain via StateView (poolId = keccak256(PoolKey)), quote via V4Quoter.
+ * Curve: MetaRegistry on-chain (find_pools_for_coins / get_coin_indices / get_balances), quote pool.get_dy.
+ * THENA classic (Solidly): PairFactory.getPair(a,b,stable) + pair.getAmountOut. Algebra (THENA Fusion/V3, QuickSwap V3): factory.poolByPair.
  * CoW: quote resmi api.cow.fi. Tidak memakai DexScreener.
  */
+import { keccak256 } from "ethers";
 import { sleep } from "./rate-limit";
 import { detectSolanaPools, simulateSolanaPools, SOL_RPC_ENV } from "./dex-pools-solana";
 import { DEX_SIM_COW_KEY, dexPoolKey, summarizeMid } from "./dex-pools-types";
-import { getSwapDex, parseUnitsStr, SWAP_CHAINS, type SwapGasRequest, type SwapQuote, type SwapQuoteRequest } from "./dex-swap-types";
-import type { DexCowInfo, DexId, DexPoolInfo, DexPoolsResult, DexSimResult, DexSimRow, DexSimSide } from "./dex-pools-types";
+import { getSwapDex, parseUnitsStr, SWAP_CHAINS, SWAP_SELECTORS, type SwapChainKey, type SwapGasRequest, type SwapQuote, type SwapQuoteRequest } from "./dex-swap-types";
+import { tokenAmountToRaw, type DexCowInfo, type DexId, type DexPoolInfo, type DexPoolsResult, type DexSimAmountUnit, type DexSimResult, type DexSimRow, type DexSimSide } from "./dex-pools-types";
 
 // ---------- konfigurasi per chain ----------
 
 type BaseToken = { symbol: string; address: string; decimals: number; stable: boolean };
 
-type V2Dex = { id: DexId; factory: string; router: string; feePct: number };
+/** feeFromPair: fee dibaca dari pair.swapFee() (Biswap: per-mil, 2 = 0.2%). */
+type V2Dex = { id: DexId; factory: string; router: string; feePct: number; feeFromPair?: boolean };
 type V3Dex = { id: DexId; factory: string; quoter: string; fees: number[] };
+/** Solidly fork (THENA classic): getPair(a,b,stable), fee dari factory.getFee(stable) (basis 10000). */
+type SolidlyDex = { id: DexId; factory: string };
+/** Algebra (poolByPair + globalState). quoter null = tidak ada quoter resmi terdokumentasi -> simulasi '–'. */
+type AlgebraDex = { id: DexId; factory: string; quoter: string | null };
+type V4Config = { id: DexId; stateView: string; quoter: string; tiers: Array<{ fee: number; tickSpacing: number }> };
+type CurveConfig = { id: DexId; metaRegistry: string };
 
 type ChainConfig = {
   key: string; // label kontrak di tabel (hasil shortChainLabel)
@@ -24,6 +35,12 @@ type ChainConfig = {
   multicall3: string;
   v2: V2Dex[];
   v3: V3Dex[];
+  solidly: SolidlyDex[];
+  algebra: AlgebraDex[];
+  v4: V4Config | null;
+  curve: CurveConfig | null;
+  /** Native (address 0) untuk pool Uniswap V4 ETH. */
+  native: BaseToken | null;
   /** Pool V3 native/stable untuk harga native (USD). */
   nativeUsdPool: { pool: string; usdIsToken0: boolean; usdDecimals: number } | null;
   balancerVault: string | null;
@@ -35,6 +52,7 @@ type ChainConfig = {
 
 const MAINNET_WETH: BaseToken = { symbol: "WETH", address: "0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2", decimals: 18, stable: false };
 const BSC_WBNB: BaseToken = { symbol: "WBNB", address: "0xbb4CdB9CBd36B01bD1cBaEBF2De08d9173bc095c", decimals: 18, stable: false };
+const POLYGON_WPOL: BaseToken = { symbol: "WPOL", address: "0x0d500B1d8E8eF31E21C99d1Db9A6444d3ADf1270", decimals: 18, stable: false };
 
 const CHAINS: Record<string, ChainConfig> = {
   ERC20: {
@@ -49,6 +67,23 @@ const CHAINS: Record<string, ChainConfig> = {
     v3: [
       { id: "univ3", factory: "0x1F98431c8aD98523631AE4a59f267346ea31F984", quoter: "0x61fFE014bA17989E743c5F6cB21bF9697530B21e", fees: [100, 500, 3000, 10000] },
     ],
+    solidly: [],
+    algebra: [],
+    // docs.uniswap.org/contracts/v4/deployments (Ethereum): StateView + Quoter. Probe tier standar tanpa hook.
+    v4: {
+      id: "univ4",
+      stateView: "0x7ffe42c4a5deea5b0fec41c94c136cf115597227",
+      quoter: "0x99bd42B2B22e531f283b7F8a86dFf631EB16A9D1",
+      tiers: [
+        { fee: 100, tickSpacing: 1 },
+        { fee: 500, tickSpacing: 10 },
+        { fee: 3000, tickSpacing: 60 },
+        { fee: 10000, tickSpacing: 200 },
+      ],
+    },
+    // docs.curve.finance: MetaRegistry Ethereum (AddressProvider id 7)
+    curve: { id: "curve", metaRegistry: "0xF98B45FA17DE75FB1aD0e7aFD971b0ca00e379fC" },
+    native: { symbol: "ETH", address: "0x0000000000000000000000000000000000000000", decimals: 18, stable: false },
     // Uniswap V3 USDC/WETH 0.05% (USDC = token0, 6 desimal)
     nativeUsdPool: { pool: "0x88e6A0c2dDD26FEEb64F039a2c41296FcB3f5640", usdIsToken0: true, usdDecimals: 6 },
     balancerVault: "0xBA12222222228d8Ba445958a75a0704d566BF2C8",
@@ -69,10 +104,23 @@ const CHAINS: Record<string, ChainConfig> = {
     multicall3: "0xcA11bde05977b3631167028862bE2a173976CA11",
     v2: [
       { id: "pancakev2", factory: "0xcA143Ce32Fe78f1f7019d7d551a6402fC5350c73", router: "0x10ED43C718714eb63d5aA57B78B54704E256024E", feePct: 0.25 },
+      // Biswap V2 (BscScan "Biswap: Deployer"; router.factory() == factory). Fee per pair: swapFee()/1000.
+      { id: "biswap", factory: "0x858E3312ed3A876947EA49d572A7C42DE08af7EE", router: "0x3a6d8cA21D1CF76F653A67577FA0D27453350dD8", feePct: 0.2, feeFromPair: true },
     ],
     v3: [
       { id: "pancakev3", factory: "0x0BFbCF9fa4f9C56B0F40a671Ad40E0805A091865", quoter: "0xB048Bbc1Ee6b733FFfCFb9e9CeF7375518e25997", fees: [100, 500, 2500, 10000] },
     ],
+    // THENA classic PairFactory (Solidly: volatile + stable)
+    solidly: [{ id: "thena", factory: "0xAFD89d21BdB66d00817d4153E055830B1c2B3970" }],
+    algebra: [
+      // THENA FUSION = Algebra v1.0 (docs.algebra.finance partners/Thena): factory + Quoter
+      { id: "thenafusion", factory: "0x306F06C147f064A010530292A1EB6737c3e378e4", quoter: "0xeA68020D6A9532EeC42D4dB0f92B83580c39b2cA" },
+      // THENA V3,3 = Algebra Integral (BscScan verified AlgebraFactory). Tanpa quoter resmi terdokumentasi -> mid + likuiditas saja.
+      { id: "thenav3", factory: "0x30055F87716d3DFD0E5198C27024481099fB4A98", quoter: null },
+    ],
+    v4: null,
+    curve: null,
+    native: null,
     // PancakeSwap V3 USDT/WBNB 0.01% (USDT = token0, 18 desimal di BSC)
     nativeUsdPool: { pool: "0x172fcD41E0913e95784454622d1c3724f546f849", usdIsToken0: true, usdDecimals: 18 },
     balancerVault: null,
@@ -84,6 +132,34 @@ const CHAINS: Record<string, ChainConfig> = {
       { symbol: "USDT", address: "0x55d398326f99059fF775485246999027B3197955", decimals: 18, stable: true },
       { symbol: "USDC", address: "0x8AC76a51cc950d9822D68b83fE1Ad97B32Cd580d", decimals: 18, stable: true },
       { symbol: "BUSD", address: "0xe9e7CEA3DedcA5984780Bafc599bD69ADd087D56", decimals: 18, stable: true },
+    ],
+  },
+  POLYGON: {
+    key: "POLYGON",
+    name: "Polygon",
+    rpcEnv: "POLYGON_RPC_URL",
+    multicall3: "0xcA11bde05977b3631167028862bE2a173976CA11",
+    // docs.quickswap.exchange: Polygon POS V2 factory/router
+    v2: [{ id: "quickswapv2", factory: "0x5757371414417b8C6CAad45bAeF941aBc7d3Ab32", router: "0xa5E0829CaCEd8fFDD4De3c43696c57F7D7A678ff", feePct: 0.3 }],
+    // docs.uniswap.org v3 Polygon deployments: UniswapV3Factory + QuoterV2
+    v3: [{ id: "univ3", factory: "0x1F98431c8aD98523631AE4a59f267346ea31F984", quoter: "0x61fFE014bA17989E743c5F6cB21bF9697530B21e", fees: [100, 500, 3000, 10000] }],
+    solidly: [],
+    // docs.quickswap.exchange: Polygon POS V3 Algebra core factory + Quoter
+    algebra: [{ id: "quickswapv3", factory: "0x411b0fAcC3489691f28ad58c47006AF5E3Ab3A28", quoter: "0xa15F0D7377B2A0C0c10db057f641beD21028FC89" }],
+    v4: null,
+    curve: null,
+    native: null,
+    // Uniswap V3 WPOL/USDT 0.05% (WPOL = token0, USDT token1 6 desimal)
+    nativeUsdPool: { pool: "0x9B08288C3Be4F62bbf8d1C20Ac9C5e6f9467d8B7", usdIsToken0: false, usdDecimals: 6 },
+    balancerVault: null,
+    balancerChain: null,
+    cowNetwork: null,
+    weth: POLYGON_WPOL,
+    bases: [
+      POLYGON_WPOL,
+      { symbol: "USDC", address: "0x3c499c542cEF5E3811e1192ce70d8cC03d5c3359", decimals: 6, stable: true },
+      { symbol: "USDC.e", address: "0x2791Bca1f2de4661ED88A30C99A7a9449Aa84174", decimals: 6, stable: true },
+      { symbol: "USDT", address: "0xc2132D05D31c914a87C6611C10748AEb04B58e8F", decimals: 6, stable: true },
     ],
   },
 };
@@ -133,6 +209,27 @@ const SEL = {
   getPoolTokens: "f94d4668",
   queryBatchSwap: "f84d066e",
   aggregate3: "82ad56cb",
+  // Solidly (THENA classic)
+  getPairStable: "6801cc30", // getPair(address,address,bool)
+  pairGetAmountOut: "f140a35a", // getAmountOut(uint256,address)
+  getFee: "512b45ea", // getFee(bool)
+  // Biswap pair
+  swapFee: "54cf2aeb",
+  // Algebra
+  poolByPair: "d9a641e1",
+  globalState: "e76c01e4",
+  algebraQuote: "2d9ebd1d", // quoteExactInputSingle(address,address,uint256,uint160)
+  // Curve MetaRegistry + pool
+  findPools: "a064072b", // find_pools_for_coins(address,address)
+  coinIndices: "eb85226d", // get_coin_indices(address,address,address)
+  getBalances: "92e3cc2d", // get_balances(address)
+  getDyInt: "5e0d443f", // get_dy(int128,int128,uint256)
+  getDyUint: "556d6e9f", // get_dy(uint256,uint256,uint256)
+  fee: "ddca3f43",
+  // Uniswap V4 StateView + V4Quoter
+  v4Slot0: "c815641c", // getSlot0(bytes32)
+  v4Liquidity: "fa6793d5", // getLiquidity(bytes32)
+  v4Quote: "aa9d21cb", // quoteExactInputSingle(((address,address,uint24,int24,address),bool,uint128,bytes))
 };
 
 const TWO_256 = BigInt(1) << BigInt(256);
@@ -207,6 +304,17 @@ function decodeString(hex: string): string | null {
   }
 }
 
+type V4Key = { currency0: string; currency1: string; fee: number; tickSpacing: number; hooks: string };
+
+function v4KeyWords(k: V4Key): string {
+  return wordAddr(k.currency0) + wordAddr(k.currency1) + wordUint(k.fee) + wordUint(k.tickSpacing) + wordAddr(k.hooks);
+}
+
+/** poolId Uniswap V4 = keccak256(abi.encode(PoolKey)). */
+function v4PoolId(k: V4Key): string {
+  return keccak256("0x" + v4KeyWords(k));
+}
+
 const enc = {
   noArgs: (sel: string) => "0x" + sel,
   getPair: (a: string, b: string) => "0x" + SEL.getPair + wordAddr(a) + wordAddr(b),
@@ -217,6 +325,28 @@ const enc = {
   quoteExactInputSingle: (tokenIn: string, tokenOut: string, amountIn: bigint, fee: number) =>
     "0x" + SEL.quoteExactInputSingle + wordAddr(tokenIn) + wordAddr(tokenOut) + wordUint(amountIn) + wordUint(fee) + wordUint(0),
   getPoolTokens: (poolId: string) => "0x" + SEL.getPoolTokens + wordBytes32(poolId),
+  getPairStable: (a: string, b: string, stable: boolean) => "0x" + SEL.getPairStable + wordAddr(a) + wordAddr(b) + wordBool(stable),
+  pairGetAmountOut: (amountIn: bigint, tokenIn: string) => "0x" + SEL.pairGetAmountOut + wordUint(amountIn) + wordAddr(tokenIn),
+  getFee: (stable: boolean) => "0x" + SEL.getFee + wordBool(stable),
+  poolByPair: (a: string, b: string) => "0x" + SEL.poolByPair + wordAddr(a) + wordAddr(b),
+  algebraQuote: (tokenIn: string, tokenOut: string, amountIn: bigint) =>
+    "0x" + SEL.algebraQuote + wordAddr(tokenIn) + wordAddr(tokenOut) + wordUint(amountIn) + wordUint(0),
+  findPools: (a: string, b: string) => "0x" + SEL.findPools + wordAddr(a) + wordAddr(b),
+  coinIndices: (pool: string, a: string, b: string) => "0x" + SEL.coinIndices + wordAddr(pool) + wordAddr(a) + wordAddr(b),
+  getBalances: (pool: string) => "0x" + SEL.getBalances + wordAddr(pool),
+  getDy: (uint: boolean, i: number, j: number, dx: bigint) =>
+    "0x" + (uint ? SEL.getDyUint : SEL.getDyInt) + wordUint(i) + wordUint(j) + wordUint(dx),
+  v4Slot0: (poolId: string) => "0x" + SEL.v4Slot0 + wordBytes32(poolId),
+  v4Liquidity: (poolId: string) => "0x" + SEL.v4Liquidity + wordBytes32(poolId),
+  v4Quote: (key: V4Key, zeroForOne: boolean, amountIn: bigint) =>
+    "0x" +
+    SEL.v4Quote +
+    wordUint(0x20) + // offset struct (dinamis karena hookData bytes)
+    v4KeyWords(key) +
+    wordBool(zeroForOne) +
+    wordUint(amountIn) +
+    wordUint(0x100) + // offset hookData relatif awal struct (8 word)
+    wordUint(0), // hookData kosong
   queryBatchSwap: (poolId: string, amountIn: bigint, assetIn: string, assetOut: string, funds: string) => {
     // head: kind, off(swaps), off(assets), funds(4 words) => 7 words
     const headWords = 7;
@@ -460,14 +590,60 @@ async function cowQuote(
 
 // ---------- deteksi utama ----------
 
+type PoolKind = "v2" | "v3" | "balancer" | "solidly" | "algebra" | "v4" | "curve";
+
 type Candidate = {
   info: DexPoolInfo;
   base: BaseToken;
   fee?: number; // V3 fee raw
-  kind: "v2" | "v3" | "balancer";
-  /** V2: router getAmountsOut; V3: QuoterV2. */
-  router?: string;
+  kind: PoolKind;
+  /** V2: router getAmountsOut; V3: QuoterV2; Algebra: Quoter (null = tanpa quoter); V4: V4Quoter. */
+  router?: string | null;
+  /** V4: liquidity aktif mentah (untuk estimasi kedalaman). */
+  v4L?: bigint;
+  /** Curve: get_coin_indices underlying (metapool) -> tidak didukung. */
+  curveUnderlying?: boolean;
 };
+
+const MAX_CURVE_POOLS_PER_BASE = 3;
+/** Kedalaman V4 (likuiditas aktif) dihitung untuk gerak harga ±2%. */
+const V4_DEPTH_PCT = 0.02;
+
+function isNativeAddr(a: string): boolean {
+  return a.toLowerCase() === ZERO_ADDRESS;
+}
+
+function emptyPoolInfo(dex: DexId, pool: string, pair: string, base: BaseToken, feePct: number | null): DexPoolInfo {
+  return {
+    dex,
+    pool,
+    pair,
+    quoteToken: base.address,
+    quoteSymbol: base.symbol,
+    feePct,
+    reserveToken: null,
+    reserveQuote: null,
+    liquidityUsd: null,
+    midUsd: null,
+    execUsd: null,
+    impactPct: null,
+    untradeable: false,
+  };
+}
+
+/** Estimasi nilai USD likuiditas aktif V4 untuk gerak harga ±V4_DEPTH_PCT (asumsi L konstan di rentang itu). */
+function v4DepthUsd(L: bigint, sqrtX96: bigint, tokenIs0: boolean, dt: number, db: number, tokenUsd: number, baseUsdV: number): number | null {
+  if (L === BigInt(0) || sqrtX96 === BigInt(0)) return null;
+  const l = Number(L);
+  const sp = Number(sqrtX96) / 2 ** 96;
+  if (!Number.isFinite(l) || !Number.isFinite(sp) || sp <= 0) return null;
+  const d1Raw = l * (sp * Math.sqrt(1 + V4_DEPTH_PCT) - sp); // currency1 raw
+  const d0Raw = l * (1 / (sp * Math.sqrt(1 - V4_DEPTH_PCT)) - 1 / sp); // currency0 raw
+  const [dec0, dec1] = tokenIs0 ? [dt, db] : [db, dt];
+  const [usd0, usd1] = tokenIs0 ? [tokenUsd, baseUsdV] : [baseUsdV, tokenUsd];
+  const v = (d0Raw / 10 ** dec0) * usd0 + (d1Raw / 10 ** dec1) * usd1;
+  return Number.isFinite(v) && v > 0 ? v : null;
+}
 
 export type DetectOptions = {
   sizeUsd: number;
@@ -505,6 +681,38 @@ export async function detectDexPools(chainKey: string, contractRaw: string, opts
     for (const d of cfg.v3) {
       for (const fee of d.fees) {
         push(`${d.id}:${b.symbol}:${fee}`, { target: d.factory, data: enc.getPool(contract, b.address, fee) });
+      }
+    }
+    for (const d of cfg.solidly) {
+      push(`${d.id}:${b.symbol}:v`, { target: d.factory, data: enc.getPairStable(contract, b.address, false) });
+      push(`${d.id}:${b.symbol}:s`, { target: d.factory, data: enc.getPairStable(contract, b.address, true) });
+    }
+    for (const d of cfg.algebra) push(`${d.id}:${b.symbol}`, { target: d.factory, data: enc.poolByPair(contract, b.address) });
+    if (cfg.curve) push(`curve:${b.symbol}`, { target: cfg.curve.metaRegistry, data: enc.findPools(contract, b.address) });
+  }
+  for (const d of cfg.solidly) {
+    push(`${d.id}:fee:v`, { target: d.factory, data: enc.getFee(false) });
+    push(`${d.id}:fee:s`, { target: d.factory, data: enc.getFee(true) });
+  }
+  // Uniswap V4: PoolKey standar (tanpa hook) untuk native + base token.
+  const v4Bases = cfg.v4 ? [...(cfg.native ? [cfg.native] : []), ...bases] : [];
+  const v4Keys: Array<{ base: BaseToken; key: V4Key; id: string; tag: string }> = [];
+  if (cfg.v4) {
+    for (const b of v4Bases) {
+      for (const t of cfg.v4.tiers) {
+        const tokenIs0 = isLower(contract, b.address);
+        const key: V4Key = {
+          currency0: tokenIs0 ? contract : b.address,
+          currency1: tokenIs0 ? b.address : contract,
+          fee: t.fee,
+          tickSpacing: t.tickSpacing,
+          hooks: ZERO_ADDRESS,
+        };
+        const id = v4PoolId(key);
+        const tag = `univ4:${b.symbol}:${t.fee}`;
+        v4Keys.push({ base: b, key, id, tag });
+        push(`${tag}:slot0`, { target: cfg.v4.stateView, data: enc.v4Slot0(id) });
+        push(`${tag}:liq`, { target: cfg.v4.stateView, data: enc.v4Liquidity(id) });
       }
     }
   }
@@ -547,7 +755,8 @@ export async function detectDexPools(chainKey: string, contractRaw: string, opts
     ethUsd = v3PriceInBase(sqrt, !cfg.nativeUsdPool.usdIsToken0, cfg.weth.decimals, cfg.nativeUsdPool.usdDecimals);
   }
   if (!ethUsd) warnings.push(`Harga ${cfg.weth.symbol} tidak terbaca; pool ${cfg.weth.symbol} dihitung tanpa USD`);
-  const baseUsd = (b: BaseToken): number | null => (b.stable ? 1 : b.address.toLowerCase() === cfg.weth.address.toLowerCase() ? ethUsd : null);
+  const baseUsd = (b: BaseToken): number | null =>
+    b.stable ? 1 : b.address.toLowerCase() === cfg.weth.address.toLowerCase() || isNativeAddr(b.address) ? ethUsd : null;
 
   const candidates: Candidate[] = [];
   for (const b of bases) {
@@ -607,6 +816,84 @@ export async function detectDexPools(chainKey: string, contractRaw: string, opts
     }
   }
 
+  const pairLabel = (b: BaseToken) => `${symbol ?? "TOKEN"}/${b.symbol}`;
+  // THENA classic (Solidly): volatile + stable.
+  for (const d of cfg.solidly) {
+    const feeOf = (k: "v" | "s"): number | null => {
+      const r = get1(`${d.id}:fee:${k}`);
+      return r?.success && r.data.length >= 64 ? Number(readUint(r.data, 0)) / 100 : null;
+    };
+    for (const b of bases) {
+      for (const k of ["v", "s"] as const) {
+        const r = get1(`${d.id}:${b.symbol}:${k}`);
+        if (!r?.success) continue;
+        const pair = readAddr(r.data, 0);
+        if (pair.toLowerCase() === ZERO_ADDRESS) continue;
+        const info = emptyPoolInfo(d.id, pair, pairLabel(b), b, feeOf(k));
+        info.stable = k === "s";
+        info.note = k === "s" ? "stable" : "volatile";
+        candidates.push({ base: b, kind: "solidly", info });
+      }
+    }
+  }
+  // Algebra (THENA Fusion / THENA V3 / QuickSwap V3): 1 pool per pasangan.
+  for (const d of cfg.algebra) {
+    for (const b of bases) {
+      const r = get1(`${d.id}:${b.symbol}`);
+      if (!r?.success) continue;
+      const pool = readAddr(r.data, 0);
+      if (pool.toLowerCase() === ZERO_ADDRESS) continue;
+      const info = emptyPoolInfo(d.id, pool, pairLabel(b), b, null);
+      if (!d.quoter) info.note = "tanpa quoter resmi · harga mid";
+      candidates.push({ base: b, kind: "algebra", router: d.quoter, info });
+    }
+  }
+  // Curve: pool dari MetaRegistry.
+  if (cfg.curve) {
+    const seen = new Set<string>();
+    for (const b of bases) {
+      const r = get1(`curve:${b.symbol}`);
+      if (!r?.success || r.data.length < 128) continue;
+      const addrs = readUintArrayAt(r.data, Number(readUint(r.data, 0))).map((v) => "0x" + v.toString(16).padStart(40, "0"));
+      let n = 0;
+      for (const pool of addrs) {
+        const key = `${pool.toLowerCase()}|${b.address.toLowerCase()}`;
+        if (pool.toLowerCase() === ZERO_ADDRESS || seen.has(key)) continue;
+        seen.add(key);
+        candidates.push({ base: b, kind: "curve", info: emptyPoolInfo(cfg.curve.id, pool, pairLabel(b), b, null) });
+        if (++n >= MAX_CURVE_POOLS_PER_BASE) break;
+      }
+    }
+  }
+  // Uniswap V4: pool ada kalau sqrtPriceX96 != 0.
+  if (cfg.v4) {
+    for (const k of v4Keys) {
+      const s0 = get1(`${k.tag}:slot0`);
+      if (!s0?.success || s0.data.length < 256) continue;
+      const sqrt = readUint(s0.data, 0);
+      if (sqrt === BigInt(0)) continue;
+      const lpFee = Number(readUint(s0.data, 3));
+      const lr = get1(`${k.tag}:liq`);
+      const L = lr?.success ? readUint(lr.data, 0) : BigInt(0);
+      const info = emptyPoolInfo(cfg.v4.id, k.id, pairLabel(k.base), k.base, lpFee / 10_000);
+      info.poolId = k.id;
+      info.v4Key = k.key;
+      info.v3Liquidity = L.toString();
+      const tokenIs0 = k.key.currency0.toLowerCase() === tokenLc;
+      const bu = baseUsd(k.base);
+      const priceInBase = v3PriceInBase(sqrt, tokenIs0, decimals, k.base.decimals);
+      if (L === BigInt(0)) {
+        info.untradeable = true;
+        info.note = "liquidity() = 0";
+      } else if (priceInBase != null && bu != null) {
+        info.midUsd = priceInBase * bu;
+        info.liquidityUsd = v4DepthUsd(L, sqrt, tokenIs0, decimals, k.base.decimals, info.midUsd, bu);
+        info.note = `kedalaman ±${V4_DEPTH_PCT * 100}% (L aktif)`;
+      }
+      candidates.push({ base: k.base, kind: "v4", router: cfg.v4.quoter, v4L: L, info });
+    }
+  }
+
   // Balancer: pool yang berisi token + salah satu base token.
   const balApi = await balancerPromise;
   type BalCand = { api: BalancerApiPool; base: BaseToken };
@@ -628,13 +915,20 @@ export async function detectDexPools(chainKey: string, contractRaw: string, opts
     r2Map.push({ cand, bal, kind });
   };
   for (const c of candidates) {
-    if (c.kind === "v3") {
+    if (c.kind === "v3" || c.kind === "algebra") {
       push2({ target: c.info.pool, data: enc.noArgs(SEL.liquidity) }, "liq", c);
-      push2({ target: c.info.pool, data: enc.noArgs(SEL.slot0) }, "slot0", c);
+      push2({ target: c.info.pool, data: enc.noArgs(c.kind === "v3" ? SEL.slot0 : SEL.globalState) }, c.kind === "v3" ? "slot0" : "gstate", c);
       push2({ target: contract, data: enc.balanceOf(c.info.pool) }, "balTok", c);
       push2({ target: c.base.address, data: enc.balanceOf(c.info.pool) }, "balBase", c);
-    } else {
+    } else if (c.kind === "curve" && cfg.curve) {
+      push2({ target: cfg.curve.metaRegistry, data: enc.coinIndices(c.info.pool, contract, c.base.address) }, "cidx", c);
+      push2({ target: cfg.curve.metaRegistry, data: enc.getBalances(c.info.pool) }, "cbal", c);
+      push2({ target: c.info.pool, data: enc.noArgs(SEL.fee) }, "cfee", c);
+    } else if (c.kind === "v2" || c.kind === "solidly") {
       push2({ target: c.info.pool, data: enc.noArgs(SEL.getReserves) }, "reserves", c);
+      if (c.kind === "v2" && cfg.v2.find((d) => d.id === c.info.dex)?.feeFromPair) {
+        push2({ target: c.info.pool, data: enc.noArgs(SEL.swapFee) }, "swapFee", c);
+      }
     }
   }
   if (cfg.balancerVault) {
@@ -705,9 +999,42 @@ export async function detectDexPools(chainKey: string, contractRaw: string, opts
       c.info.reserveQuote = toHuman(rb, c.base.decimals);
       if (rt === BigInt(0) || rb === BigInt(0)) c.info.untradeable = true;
       else if (bu != null) {
-        c.info.midUsd = (c.info.reserveQuote / c.info.reserveToken) * bu;
+        // Solidly stable: kurva x³y+y³x -> mid dari quote kecil (ronde 3), bukan rasio reserve.
+        if (!c.info.stable) c.info.midUsd = (c.info.reserveQuote / c.info.reserveToken) * bu;
         c.info.liquidityUsd = c.info.reserveQuote * bu * 2;
       }
+    } else if (m.kind === "swapFee") {
+      if (r.success && r.data.length >= 64) c.info.feePct = Number(readUint(r.data, 0)) / 10;
+    } else if (m.kind === "gstate") {
+      // Algebra globalState: (uint160 price, int24 tick, uint16 fee, ...) — fee satuan 1e-6.
+      if (r.success && r.data.length >= 192) {
+        v3Sqrt.set(c, readUint(r.data, 0));
+        c.info.feePct = Number(readUint(r.data, 2)) / 10_000;
+      }
+    } else if (m.kind === "cidx") {
+      if (r.success && r.data.length >= 192) {
+        c.info.curveIdx = { i: Number(readUint(r.data, 0)), j: Number(readUint(r.data, 1)), uint: false };
+        c.curveUnderlying = readUint(r.data, 2) === BigInt(1);
+      } else {
+        c.info.untradeable = true;
+        c.info.note = "get_coin_indices gagal";
+      }
+    } else if (m.kind === "cbal") {
+      if (r.success && r.data.length >= 64 * 8 && c.info.curveIdx && !c.curveUnderlying) {
+        const rt = readUint(r.data, c.info.curveIdx.i);
+        const rb = readUint(r.data, c.info.curveIdx.j);
+        c.info.reserveToken = toHuman(rt, decimals);
+        c.info.reserveQuote = toHuman(rb, c.base.decimals);
+        if (rt === BigInt(0) || rb === BigInt(0)) {
+          c.info.untradeable = true;
+          c.info.note = "saldo pool 0";
+        } else if (bu != null) c.info.liquidityUsd = c.info.reserveQuote * bu;
+      } else if (c.curveUnderlying) {
+        c.info.untradeable = true;
+        c.info.note = "metapool underlying (tidak didukung)";
+      }
+    } else if (m.kind === "cfee") {
+      if (r.success && r.data.length >= 64) c.info.feePct = Number(readUint(r.data, 0)) / 1e8;
     } else if (m.kind === "liq") {
       const liq = r.success ? readUint(r.data, 0) : BigInt(0);
       c.info.v3Liquidity = liq.toString();
@@ -761,26 +1088,39 @@ export async function detectDexPools(chainKey: string, contractRaw: string, opts
 
   // ---- Ronde 3: quote eksekusi (size + kecil) ----
   const r3: Call[] = [];
-  const r3Map: Array<{ cand: Candidate; small: boolean }> = [];
+  const r3Map: Array<{ cand: Candidate; small: boolean; curveUint?: boolean }> = [];
+  /** Pool tanpa metode quote (Algebra tanpa quoter resmi) tidak boleh ditandai untradeable karena quote kosong. */
+  const hasQuote = (c: Candidate) => !(c.kind === "algebra" && !c.router);
   if (amountIn > BigInt(0)) {
     for (const c of candidates) {
       if (c.info.untradeable) continue;
       for (const small of [false, true]) {
         const amt = small ? amountSmall : amountIn;
-        let call: Call | null = null;
+        const calls: Array<{ call: Call; curveUint?: boolean }> = [];
         if (c.kind === "v3" && c.router && c.fee != null) {
-          call = { target: c.router, data: enc.quoteExactInputSingle(contract, c.base.address, amt, c.fee) };
+          calls.push({ call: { target: c.router, data: enc.quoteExactInputSingle(contract, c.base.address, amt, c.fee) } });
         } else if (c.kind === "v2" && c.router) {
-          call = { target: c.router, data: enc.getAmountsOut(amt, [contract, c.base.address]) };
+          calls.push({ call: { target: c.router, data: enc.getAmountsOut(amt, [contract, c.base.address]) } });
         } else if (c.kind === "balancer" && cfg.balancerVault && c.info.poolId) {
-          call = {
-            target: cfg.balancerVault,
-            data: enc.queryBatchSwap(c.info.poolId, amt, contract, c.base.address, cfg.multicall3),
-          };
+          calls.push({
+            call: { target: cfg.balancerVault, data: enc.queryBatchSwap(c.info.poolId, amt, contract, c.base.address, cfg.multicall3) },
+          });
+        } else if (c.kind === "solidly") {
+          calls.push({ call: { target: c.info.pool, data: enc.pairGetAmountOut(amt, contract) } });
+        } else if (c.kind === "algebra" && c.router) {
+          calls.push({ call: { target: c.router, data: enc.algebraQuote(contract, c.base.address, amt) } });
+        } else if (c.kind === "v4" && c.router && c.info.v4Key) {
+          const zeroForOne = c.info.v4Key.currency0.toLowerCase() === tokenLc;
+          calls.push({ call: { target: c.router, data: enc.v4Quote(c.info.v4Key, zeroForOne, amt) } });
+        } else if (c.kind === "curve" && c.info.curveIdx) {
+          // Stableswap pakai int128, cryptoswap/NG uint256: coba keduanya, ambil yang sukses.
+          for (const u of [false, true]) {
+            calls.push({ call: { target: c.info.pool, data: enc.getDy(u, c.info.curveIdx.i, c.info.curveIdx.j, amt) }, curveUint: u });
+          }
         }
-        if (call) {
-          r3.push(call);
-          r3Map.push({ cand: c, small });
+        for (const x of calls) {
+          r3.push(x.call);
+          r3Map.push({ cand: c, small, curveUint: x.curveUint });
         }
       }
     }
@@ -789,11 +1129,16 @@ export async function detectDexPools(chainKey: string, contractRaw: string, opts
   const smallOut = new Map<Candidate, bigint>();
   const sizeOut = new Map<Candidate, bigint>();
   res3.forEach((r, i) => {
-    const { cand, small } = r3Map[i];
-    if (!r.success || !r.data) return;
+    const { cand, small, curveUint } = r3Map[i];
+    if (!r.success || !r.data || r.data.length < 64) return;
     let out = BigInt(0);
-    if (cand.kind === "v3") out = readUint(r.data, 0);
-    else if (cand.kind === "balancer") {
+    if (cand.kind === "v3" || cand.kind === "solidly" || cand.kind === "algebra" || cand.kind === "v4" || cand.kind === "curve") {
+      out = readUint(r.data, 0);
+      if (cand.kind === "curve") {
+        if (out === BigInt(0)) return;
+        if (cand.info.curveIdx && curveUint != null) cand.info.curveIdx.uint = curveUint;
+      }
+    } else if (cand.kind === "balancer") {
       const deltas = readUintArrayAt(r.data, Number(readUint(r.data, 0)));
       const d1 = deltas[1] ?? BigInt(0);
       const signed = d1 >= BigInt(1) << BigInt(255) ? d1 - TWO_256 : d1;
@@ -813,7 +1158,7 @@ export async function detectDexPools(chainKey: string, contractRaw: string, opts
     const o = sizeOut.get(c);
     const so0 = smallOut.get(c);
     // Mode mid: pool baru untradeable kalau quote KECIL pun gagal (quote ukuran penuh gagal = cuma likuiditas tipis).
-    if (amountIn > BigInt(0) && (!so0 || so0 === BigInt(0)) && (!o || o === BigInt(0))) {
+    if (amountIn > BigInt(0) && hasQuote(c) && (!so0 || so0 === BigInt(0)) && (!o || o === BigInt(0))) {
       c.info.untradeable = true;
       c.info.note = c.info.note ? `${c.info.note} · quote gagal` : "quote gagal / likuiditas kurang";
       continue;
@@ -827,6 +1172,10 @@ export async function detectDexPools(chainKey: string, contractRaw: string, opts
       if (c.info.midUsd == null && so && so > BigInt(0) && inSmallHuman > 0) {
         c.info.midUsd = (toHuman(so, c.base.decimals) * bu) / inSmallHuman;
       }
+    }
+    // Curve: tambah sisi token ke likuiditas setelah mid diketahui (sisi base sudah dari get_balances).
+    if (c.kind === "curve" && c.info.midUsd != null && c.info.liquidityUsd != null && c.info.reserveToken != null) {
+      c.info.liquidityUsd += c.info.reserveToken * c.info.midUsd;
     }
   }
 
@@ -857,7 +1206,23 @@ export async function detectDexPools(chainKey: string, contractRaw: string, opts
   const dexSet = new Set<DexId>();
   for (const c of candidates) if (!c.info.untradeable) dexSet.add(c.info.dex);
   if (cow?.ok) dexSet.add("cow");
-  const order: DexId[] = ["univ3", "univ2", "sushi", "pancakev3", "pancakev2", "balancer", "cow"];
+  const order: DexId[] = [
+    "univ4",
+    "univ3",
+    "univ2",
+    "sushi",
+    "curve",
+    "pancakev3",
+    "pancakev2",
+    "thenav3",
+    "thenafusion",
+    "thena",
+    "biswap",
+    "quickswapv3",
+    "quickswapv2",
+    "balancer",
+    "cow",
+  ];
 
   const pools = candidates
     .map((c) => c.info)
@@ -895,12 +1260,19 @@ export async function detectDexPools(chainKey: string, contractRaw: string, opts
 
 /**
  * Simulasi per pool pakai base token pool itu sendiri:
- * Jual = token -> base pool, Beli = base pool -> token. Ukuran = amountUsd.
- * V3 (Uni/Pancake): QuoterV2 quoteExactInputSingle dua arah. V2 (Uni/Sushi/Pancake): rumus constant-product
- * dari getReserves terbaru. Balancer: Vault.queryBatchSwap dua arah. Impact = quote penuh vs quote 1/100.
+ * Jual = token -> base pool, Beli = base pool -> token.
+ * Ukuran jual USD = amountUsd / refUsd token; ukuran jual token = amount langsung (desimal token, tanpa konversi USD).
+ * Beli selalu amountUsd dalam base pool. V3: QuoterV2 quoteExactInputSingle. V2: rumus constant-product
+ * dari getReserves. Balancer: Vault.queryBatchSwap. Impact = quote penuh vs quote 1/100.
  * CoW: quote indikatif arah jual saja (Beli '–').
  */
-export async function simulateDexPools(result: DexPoolsResult, side: DexSimSide, amountUsd: number): Promise<DexSimResult> {
+export async function simulateDexPools(
+  result: DexPoolsResult,
+  side: DexSimSide,
+  amountUsd: number,
+  amountUnit: DexSimAmountUnit = "usd",
+  amountStr?: string,
+): Promise<DexSimResult> {
   const chainKey = result.chain;
   const cfg = getDexChainConfig(chainKey);
   if (!cfg) throw new Error(`Chain ${chainKey} belum didukung`);
@@ -908,14 +1280,18 @@ export async function simulateDexPools(result: DexPoolsResult, side: DexSimSide,
   if (!rpcUrl) throw new Error(`${cfg.rpcEnv} belum diisi di .env`);
   const contract = result.contract;
   const decimals = result.decimals;
+  const unit: DexSimAmountUnit = side === "sell" && amountUnit === "token" ? "token" : "usd";
+  const amount = amountUsd;
   const warnings: string[] = [];
   const rows: Record<string, DexSimRow> = {};
   const out: DexSimResult = {
     chain: chainKey,
     contract,
     side,
-    amountUsd,
-    resultUnit: side === "sell" ? "USD" : "TOKEN",
+    amountUsd: unit === "usd" ? amountUsd : 0,
+    amount,
+    amountUnit: unit,
+    resultUnit: side === "sell" && unit === "usd" ? "USD" : "TOKEN",
     rows,
     cow: null,
     bestKey: null,
@@ -926,9 +1302,9 @@ export async function simulateDexPools(result: DexPoolsResult, side: DexSimSide,
     warnings.push("Desimal token tidak diketahui");
     return out;
   }
-  const baseByAddr = new Map(cfg.bases.map((b) => [b.address.toLowerCase(), b]));
+  const baseByAddr = new Map([...cfg.bases, ...(cfg.native ? [cfg.native] : [])].map((b) => [b.address.toLowerCase(), b]));
 
-  type Job = { key: string; p: DexPoolInfo; base: BaseToken; kind: "v2" | "v3" | "balancer"; fee?: number; feeBps?: number; quoter?: string };
+  type Job = { key: string; p: DexPoolInfo; base: BaseToken; kind: PoolKind; fee?: number; feeBps?: number; quoter?: string };
   const jobs: Job[] = [];
   for (const p of result.pools) {
     if (p.untradeable) continue;
@@ -937,9 +1313,15 @@ export async function simulateDexPools(result: DexPoolsResult, side: DexSimSide,
     const key = dexPoolKey(p);
     const v3 = cfg.v3.find((d) => d.id === p.dex);
     const v2 = cfg.v2.find((d) => d.id === p.dex);
+    const alg = cfg.algebra.find((d) => d.id === p.dex);
     if (v3 && p.feePct != null) jobs.push({ key, p, base, kind: "v3", fee: Math.round(p.feePct * 10_000), quoter: v3.quoter });
     else if (v2) jobs.push({ key, p, base, kind: "v2", feeBps: Math.round((p.feePct ?? v2.feePct) * 100) });
     else if (p.dex === "balancer" && p.poolId && cfg.balancerVault) jobs.push({ key, p, base, kind: "balancer" });
+    else if (cfg.solidly.some((d) => d.id === p.dex)) jobs.push({ key, p, base, kind: "solidly" });
+    else if (alg?.quoter) jobs.push({ key, p, base, kind: "algebra", quoter: alg.quoter });
+    else if (alg) rows[key] = { execUsd: null, impactPct: null, result: null, note: `${p.dex === "thenav3" ? "THENA V3" : "Algebra"}: tanpa quoter resmi` };
+    else if (cfg.v4 && p.dex === cfg.v4.id && p.v4Key) jobs.push({ key, p, base, kind: "v4", quoter: cfg.v4.quoter });
+    else if (cfg.curve && p.dex === cfg.curve.id && p.curveIdx) jobs.push({ key, p, base, kind: "curve" });
   }
 
   // Ronde A: harga native terbaru + reserves V2 terbaru.
@@ -954,7 +1336,8 @@ export async function simulateDexPools(result: DexPoolsResult, side: DexSimSide,
     const r = resA[ai++];
     if (r?.success) ethUsd = v3PriceInBase(readUint(r.data, 0), !cfg.nativeUsdPool.usdIsToken0, cfg.weth.decimals, cfg.nativeUsdPool.usdDecimals);
   }
-  const baseUsd = (b: BaseToken): number | null => (b.stable ? 1 : b.address.toLowerCase() === cfg.weth.address.toLowerCase() ? ethUsd : null);
+  const baseUsd = (b: BaseToken): number | null =>
+    b.stable ? 1 : b.address.toLowerCase() === cfg.weth.address.toLowerCase() || isNativeAddr(b.address) ? ethUsd : null;
   const reserves = new Map<Job, { rt: bigint; rb: bigint }>();
   for (const j of v2Jobs) {
     const r = resA[ai++];
@@ -966,8 +1349,13 @@ export async function simulateDexPools(result: DexPoolsResult, side: DexSimSide,
   }
 
   const refUsd = result.refUsd;
-  if (side === "sell" && !refUsd) warnings.push("Harga referensi tidak ada; simulasi jual dilewati");
+  if (side === "sell" && unit === "usd" && !refUsd) warnings.push("Harga referensi tidak ada; simulasi jual dilewati");
   const amountsFor = (j: Job): { full: bigint; small: bigint; inHuman: number } | null => {
+    if (side === "sell" && unit === "token") {
+      const full = tokenAmountToRaw(amountStr ?? amount, decimals);
+      if (full === BigInt(0)) return null;
+      return { full, small: full / BigInt(100), inHuman: amount };
+    }
     const bu = baseUsd(j.base);
     if (bu == null) return null;
     if (side === "sell") {
@@ -1000,6 +1388,21 @@ export async function simulateDexPools(result: DexPoolsResult, side: DexSimSide,
       } else if (j.kind === "balancer" && cfg.balancerVault && j.p.poolId) {
         rb.push({ target: cfg.balancerVault, data: enc.queryBatchSwap(j.p.poolId, amt, inAddr, outAddr, cfg.multicall3) });
         rbMap.push({ j, small });
+      } else if (j.kind === "solidly") {
+        rb.push({ target: j.p.pool, data: enc.pairGetAmountOut(amt, inAddr) });
+        rbMap.push({ j, small });
+      } else if (j.kind === "algebra" && j.quoter) {
+        rb.push({ target: j.quoter, data: enc.algebraQuote(inAddr, outAddr, amt) });
+        rbMap.push({ j, small });
+      } else if (j.kind === "v4" && j.quoter && j.p.v4Key) {
+        const zeroForOne = j.p.v4Key.currency0.toLowerCase() === inAddr.toLowerCase();
+        rb.push({ target: j.quoter, data: enc.v4Quote(j.p.v4Key, zeroForOne, amt) });
+        rbMap.push({ j, small });
+      } else if (j.kind === "curve" && j.p.curveIdx) {
+        const { i, j: jj, uint } = j.p.curveIdx;
+        const [ci, cj] = side === "sell" ? [i, jj] : [jj, i];
+        rb.push({ target: j.p.pool, data: enc.getDy(uint, ci, cj, amt) });
+        rbMap.push({ j, small });
       } else if (j.kind === "v2") {
         const rs = reserves.get(j);
         if (!rs || rs.rt === BigInt(0) || rs.rb === BigInt(0)) continue;
@@ -1016,9 +1419,9 @@ export async function simulateDexPools(result: DexPoolsResult, side: DexSimSide,
   const resB = await multicall(rpcUrl, cfg, rb);
   resB.forEach((r, i) => {
     const { j, small } = rbMap[i];
-    if (!r.success || !r.data) return;
+    if (!r.success || !r.data || r.data.length < 64) return;
     let o = BigInt(0);
-    if (j.kind === "v3") o = readUint(r.data, 0);
+    if (j.kind !== "balancer") o = readUint(r.data, 0);
     else {
       const deltas = readUintArrayAt(r.data, Number(readUint(r.data, 0)));
       const d1 = deltas[1] ?? BigInt(0);
@@ -1033,8 +1436,13 @@ export async function simulateDexPools(result: DexPoolsResult, side: DexSimSide,
   for (const j of jobs) {
     const amts = amountsFor(j);
     const bu = baseUsd(j.base);
-    if (!amts || bu == null) {
-      rows[j.key] = { execUsd: null, impactPct: null, result: null, note: bu == null ? `harga ${j.base.symbol} tidak ada` : "tanpa harga ref" };
+    if (!amts) {
+      rows[j.key] = {
+        execUsd: null,
+        impactPct: null,
+        result: null,
+        note: unit === "token" ? "jumlah token tidak valid" : bu == null ? `harga ${j.base.symbol} tidak ada` : "tanpa harga ref",
+      };
       continue;
     }
     const o = outs.get(j);
@@ -1044,13 +1452,19 @@ export async function simulateDexPools(result: DexPoolsResult, side: DexSimSide,
     }
     const smallInHuman = amts.inHuman / 100;
     if (side === "sell") {
-      const usd = toHuman(o.full, j.base.decimals) * bu;
-      const exec = amts.inHuman > 0 ? usd / amts.inHuman : null;
-      const smallExec = o.small && o.small > BigInt(0) && smallInHuman > 0 ? (toHuman(o.small, j.base.decimals) * bu) / smallInHuman : null;
+      const outHuman = toHuman(o.full, j.base.decimals);
+      const usd = bu != null ? outHuman * bu : null;
+      const exec = amts.inHuman > 0 && usd != null ? usd / amts.inHuman : null;
+      const smallOut = o.small && o.small > BigInt(0) ? toHuman(o.small, j.base.decimals) : 0;
+      const smallExec = smallOut > 0 && smallInHuman > 0 && bu != null ? (smallOut * bu) / smallInHuman : null;
+      const impactFromOut = smallOut > 0 ? Math.max(0, ((smallOut * 100 - outHuman) / (smallOut * 100)) * 100) : null;
       rows[j.key] = {
         execUsd: exec,
         result: usd,
-        impactPct: exec != null && smallExec ? Math.max(0, ((smallExec - exec) / smallExec) * 100) : null,
+        outAmount: outHuman,
+        outSymbol: j.base.symbol,
+        outUsd: usd,
+        impactPct: exec != null && smallExec ? Math.max(0, ((smallExec - exec) / smallExec) * 100) : impactFromOut,
       };
     } else {
       const tokens = toHuman(o.full, decimals);
@@ -1069,15 +1483,25 @@ export async function simulateDexPools(result: DexPoolsResult, side: DexSimSide,
   if (cfg.cowNetwork) {
     if (side === "buy") {
       out.cow = { execUsd: null, impactPct: null, result: null, note: "CoW: indikatif, simulasi beli tidak tersedia" };
-    } else if (refUsd) {
+    } else if (unit === "token" || refUsd) {
       const tokenLc = contract.toLowerCase();
       const buy = tokenLc === cfg.weth.address.toLowerCase() ? cfg.bases.find((b) => b.symbol === "USDC")! : cfg.weth;
-      const inHuman = amountUsd / refUsd;
-      const q = await cowQuote(cfg, contract, fromHuman(inHuman, decimals), buy);
+      const inRaw = unit === "token" ? tokenAmountToRaw(amountStr ?? amount, decimals) : fromHuman(amountUsd / refUsd!, decimals);
+      const inHuman = unit === "token" ? amount : amountUsd / refUsd!;
+      const q = await cowQuote(cfg, contract, inRaw, buy);
       const bu = baseUsd(buy);
-      if ("buyAmount" in q && bu != null) {
-        const usd = toHuman(q.buyAmount, buy.decimals) * bu;
-        out.cow = { execUsd: inHuman > 0 ? usd / inHuman : null, impactPct: null, result: usd, note: "indikatif" };
+      if ("buyAmount" in q) {
+        const outHuman = toHuman(q.buyAmount, buy.decimals);
+        const usd = bu != null ? outHuman * bu : null;
+        out.cow = {
+          execUsd: inHuman > 0 && usd != null ? usd / inHuman : null,
+          impactPct: null,
+          result: usd,
+          outAmount: outHuman,
+          outSymbol: buy.symbol,
+          outUsd: usd,
+          note: "indikatif",
+        };
       } else {
         out.cow = { execUsd: null, impactPct: null, result: null, note: "error" in q ? q.error : "tanpa harga" };
       }
@@ -1086,12 +1510,13 @@ export async function simulateDexPools(result: DexPoolsResult, side: DexSimSide,
 
   let bestVal = -1;
   for (const [key, row] of Object.entries(rows)) {
-    if (row.result != null && row.result > bestVal) {
-      bestVal = row.result;
+    const val = row.outUsd ?? row.result;
+    if (val != null && val > bestVal) {
+      bestVal = val;
       out.bestKey = key;
     }
   }
-  if (out.cow?.result != null && out.cow.result > bestVal) out.bestKey = DEX_SIM_COW_KEY;
+  if ((out.cow?.outUsd ?? out.cow?.result) != null && (out.cow!.outUsd ?? out.cow!.result)! > bestVal) out.bestKey = DEX_SIM_COW_KEY;
   return out;
 }
 
@@ -1181,9 +1606,14 @@ export async function getDexSim(
   contract: string,
   side: DexSimSide,
   amountUsd: number,
-  opts: DetectOptions,
+  opts: DetectOptions & { amountUnit?: DexSimAmountUnit; amountStr?: string },
 ): Promise<{ sim: DexSimResult; cached: boolean }> {
-  const key = `${dexCacheKey(chain, contract, opts.sizeUsd)}|${side}|${Math.round(amountUsd * 100) / 100}`;
+  const unit: DexSimAmountUnit = side === "sell" && opts.amountUnit === "token" ? "token" : "usd";
+  const amtKey =
+    unit === "token"
+      ? `token|${(opts.amountStr ?? String(amountUsd)).trim()}`
+      : `usd|${Math.round(amountUsd * 100) / 100}`;
+  const key = `${dexCacheKey(chain, contract, opts.sizeUsd)}|${side}|${amtKey}`;
   const hit = simCache.get(key);
   if (hit && Date.now() - hit.at < SIM_CACHE_TTL_MS) return { sim: hit.sim, cached: true };
   const running = simInflight.get(key);
@@ -1192,7 +1622,9 @@ export async function getDexSim(
     const { result } = await getDexPools(chain, contract, opts);
     await acquire();
     try {
-      return chain === "SOL" ? await simulateSolanaPools(result, side, amountUsd) : await simulateDexPools(result, side, amountUsd);
+      return chain === "SOL"
+        ? await simulateSolanaPools(result, side, amountUsd, unit, opts.amountStr)
+        : await simulateDexPools(result, side, amountUsd, unit, opts.amountStr);
     } finally {
       release();
     }
@@ -1241,6 +1673,8 @@ export async function getSwapQuote(req: SwapQuoteRequest): Promise<SwapQuote> {
   if (!base) throw new Error("Base token pool tidak dikenal");
   const fee = sw.dex.kind === "v3" ? (req.feePct != null ? Math.round(req.feePct * 10_000) : null) : null;
   if (sw.dex.kind === "v3" && (fee == null || !(fee > 0))) throw new Error("Fee tier pool V3 tidak diketahui");
+  const poolId = sw.dex.kind === "balancer" ? (req.poolId ?? "") : null;
+  if (poolId != null && !/^0x[0-9a-fA-F]{64}$/.test(poolId)) throw new Error("poolId Balancer tidak valid");
 
   // Ronde 1: metadata token + verifikasi pool via factory.
   const r1: Call[] = [
@@ -1248,7 +1682,10 @@ export async function getSwapQuote(req: SwapQuoteRequest): Promise<SwapQuote> {
     { target: req.contract, data: enc.noArgs(SEL.symbol) },
     sw.dex.kind === "v2"
       ? { target: sw.dex.factory, data: enc.getPair(req.contract, base.address) }
-      : { target: sw.dex.factory, data: enc.getPool(req.contract, base.address, fee!) },
+      : sw.dex.kind === "v3"
+        ? { target: sw.dex.factory, data: enc.getPool(req.contract, base.address, fee!) }
+        : // Balancer: Vault.getPool(poolId) -> (address pool, specialization)
+          { target: sw.dex.router, data: "0xf6c00927" + wordBytes32(poolId!) },
   ];
   if (cfg.nativeUsdPool) r1.push({ target: cfg.nativeUsdPool.pool, data: enc.noArgs(SEL.slot0) });
   const res1 = await multicall(rpcUrl, cfg, r1);
@@ -1273,6 +1710,9 @@ export async function getSwapQuote(req: SwapQuoteRequest): Promise<SwapQuote> {
   const r2: Call[] = [];
   if (sw.dex.kind === "v2") {
     r2.push({ target: sw.dex.router, data: enc.getAmountsOut(amountIn, [tokenIn.address, tokenOut.address]) });
+  } else if (sw.dex.kind === "balancer") {
+    // Vault.queryBatchSwap (GIVEN_IN, 1 langkah, pool ini saja) -> simulasi resmi Balancer untuk semua tipe pool.
+    r2.push({ target: sw.dex.router, data: enc.queryBatchSwap(poolId!, amountIn, tokenIn.address, tokenOut.address, cfg.multicall3) });
   } else {
     const quoter = cfg.v3.find((d) => d.id === req.dex)?.quoter;
     if (!quoter) throw new Error("Quoter V3 tidak ada");
@@ -1291,7 +1731,12 @@ export async function getSwapQuote(req: SwapQuoteRequest): Promise<SwapQuote> {
   const q = res2[0];
   if (q?.success && q.data) {
     if (sw.dex.kind === "v3") amountOut = readUint(q.data, 0);
-    else {
+    else if (sw.dex.kind === "balancer") {
+      const deltas = readUintArrayAt(q.data, Number(readUint(q.data, 0)));
+      const d1 = deltas[1] ?? BigInt(0);
+      const signed = d1 >= BigInt(1) << BigInt(255) ? d1 - TWO_256 : d1;
+      amountOut = signed < BigInt(0) ? -signed : BigInt(0);
+    } else {
       const amounts = readUintArrayAt(q.data, Number(readUint(q.data, 0)));
       amountOut = amounts[amounts.length - 1] ?? BigInt(0);
     }
@@ -1307,6 +1752,7 @@ export async function getSwapQuote(req: SwapQuoteRequest): Promise<SwapQuote> {
     pool: req.pool,
     router: sw.dex.router,
     fee,
+    poolId,
     tokenIn,
     tokenOut,
     amountInRaw: amountIn.toString(),
@@ -1323,16 +1769,18 @@ export async function getSwapQuote(req: SwapQuoteRequest): Promise<SwapQuote> {
 
 /** eth_estimateGas, dibatasi ke router swap yang dikenal atau approve() ke router itu. */
 export async function estimateSwapGas(req: SwapGasRequest): Promise<{ gas: string; gasPriceWei: string | null }> {
-  const chain = SWAP_CHAINS[req.chain as "ERC20" | "BEP20"];
+  const chain = SWAP_CHAINS[req.chain as SwapChainKey];
   const cfg = getDexChainConfig(req.chain);
   if (!chain || !cfg) throw new Error("Chain tidak didukung");
   const rpcUrl = getRpcUrl(req.chain);
   if (!rpcUrl) throw new Error(`${cfg.rpcEnv} belum diisi di .env`);
   if (!EVM_ADDR.test(req.from) || !EVM_ADDR.test(req.to) || !/^0x[0-9a-fA-F]*$/.test(req.data)) throw new Error("Parameter tidak valid");
-  const routers = new Set(Object.values(chain.dexes).map((d) => d!.router.toLowerCase()));
+  // Allowlist: (a) panggil fungsi swap yang tepat di router/Vault yang dikenal, atau (b) approve() dengan spender router/Vault itu.
+  const selectorsByTarget = new Map<string, string>();
+  for (const d of Object.values(chain.dexes)) if (d) selectorsByTarget.set(d.router.toLowerCase(), SWAP_SELECTORS[d.kind]);
   const data = strip0x(req.data).toLowerCase();
-  const isRouter = routers.has(req.to.toLowerCase());
-  const isApprove = data.startsWith(SEL_APPROVE) && routers.has("0x" + data.slice(8 + 24, 8 + 64));
+  const isRouter = selectorsByTarget.get(req.to.toLowerCase()) === data.slice(0, 8);
+  const isApprove = data.startsWith(SEL_APPROVE) && data.length === 8 + 128 && selectorsByTarget.has("0x" + data.slice(8 + 24, 8 + 64));
   if (!isRouter && !isApprove) throw new Error("Target transaksi tidak diizinkan");
   const [gas, gasPrice] = await Promise.all([
     rpcRaw(rpcUrl, "eth_estimateGas", [{ from: req.from, to: req.to, data: req.data }]),

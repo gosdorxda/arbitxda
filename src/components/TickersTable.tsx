@@ -233,6 +233,7 @@ const features = tableFeatures({
     onToggleBlacklist: (row: TickerRow, checked: boolean) => void;
     isFavorited: (exchange: string, rawSymbol: string) => boolean;
     onToggleFavorite: (row: TickerRow, next: boolean) => void;
+    viewExchange?: string | null;
   }>(),
 });
 
@@ -680,7 +681,13 @@ const columns = columnHelper.columns([
     meta: { align: "left" },
     cell: (info) => {
       const row = info.row.original;
-      return <DexPoolsCell contracts={row.contracts} hintUsd={dexHintUsd(row)} />;
+      return (
+        <DexPoolsCell
+          contracts={row.contracts}
+          hintUsd={dexHintUsd(row)}
+          viewExchange={info.table.options.meta?.viewExchange}
+        />
+      );
     },
   }),
   columnHelper.display({
@@ -703,6 +710,8 @@ type TickersTableProps = {
   favorites?: FavoriteEntry[];
   loading: boolean;
   onOpenOrderBook: (exchange: string, rawSymbol: string) => void;
+  /** Exchange yang sedang ditampilkan di tabel utama; kosong = semua yang aktif. */
+  viewExchange?: string | null;
 };
 
 export function TickersTable({
@@ -713,6 +722,7 @@ export function TickersTable({
   favorites = [],
   loading,
   onOpenOrderBook,
+  viewExchange = null,
 }: TickersTableProps) {
   const pendingBlacklist = useRef<Set<string>>(new Set());
   const pendingFavorites = useRef<Set<string>>(new Set());
@@ -925,6 +935,7 @@ export function TickersTable({
       onToggleBlacklist,
       isFavorited: (exchange, rawSymbol) => starred.has(favoriteKey(exchange, rawSymbol)),
       onToggleFavorite,
+      viewExchange,
     },
     defaultColumn: { sortFn },
   });
@@ -947,14 +958,31 @@ export function TickersTable({
     page: filteredCount === 0 ? 1 : pageIndex + 1,
   });
   const dexEnabled = table.getColumn("dexpools")?.getIsVisible() !== false;
+  // Prefetch kontrak didukung pertama per baris halaman ini. Signature string
+  // (bukan array pageRows) supaya re-render tidak dianggap set target baru.
+  const dexSig = pageRows
+    .map((row) => {
+      const picked = pickDexContract(row.contracts);
+      if (!picked) return "";
+      const addr = picked.chain === "SOL" ? picked.contract : picked.contract.toLowerCase();
+      return `${picked.chain}|${addr}`;
+    })
+    .filter(Boolean)
+    .join(",");
   const dexTargets = useMemo<DexTarget[]>(() => {
     const out: DexTarget[] = [];
+    const seen = new Set<string>();
     for (const row of pageRows) {
       const picked = pickDexContract(row.contracts);
-      if (picked) out.push({ ...picked, hintUsd: dexHintUsd(row) });
+      if (!picked) continue;
+      const key = `${picked.chain}|${picked.chain === "SOL" ? picked.contract : picked.contract.toLowerCase()}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push({ ...picked, hintUsd: dexHintUsd(row) });
     }
     return out;
-  }, [pageRows]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- dexSig adalah isi kontrak halaman
+  }, [dexSig]);
   const dexLookup = useDexPools(dexTargets, dexEnabled);
 
   return (

@@ -4,14 +4,26 @@
  * V3 = exactInputSingle dengan fee tier pool (dibungkus multicall(deadline, data)).
  * Semua tanda tangan di MetaMask; app tidak pernah memegang private key.
  */
-import type { DexId, DexSimSide } from "./dex-pools-types";
+import type { DexId, DexPoolInfo, DexSimSide } from "./dex-pools-types";
 
-export type SwapKind = "v2" | "v3";
+export type SwapKind = "v2" | "v3" | "balancer";
 
+/** router = kontrak yang dipanggil + spender approve (Balancer: Vault). factory kosong untuk Balancer (verifikasi via Vault.getPool). */
 export type SwapDexConfig = { kind: SwapKind; router: string; factory: string };
 
+export const BALANCER_V2_VAULT = "0xBA12222222228d8Ba445958a75a0704d566BF2C8";
+
+/** Selector fungsi swap yang boleh diestimasi server (allowlist ketat). */
+export const SWAP_SELECTORS: Record<SwapKind, string> = {
+  v2: "38ed1739", // swapExactTokensForTokens(uint256,uint256,address[],address,uint256)
+  v3: "5ae401dc", // multicall(uint256,bytes[])
+  balancer: "52bbbe29", // Vault.swap(SingleSwap,FundManagement,uint256,uint256)
+};
+
+export type SwapChainKey = "ERC20" | "BEP20" | "POLYGON";
+
 export type SwapChainConfig = {
-  key: "ERC20" | "BEP20";
+  key: SwapChainKey;
   name: string;
   chainIdHex: string;
   chainId: number;
@@ -20,8 +32,8 @@ export type SwapChainConfig = {
   dexes: Partial<Record<DexId, SwapDexConfig>>;
 };
 
-/** Alamat router resmi (dokumentasi Uniswap / Sushi / PancakeSwap). Factory sama dengan dex-pools.ts. */
-export const SWAP_CHAINS: Record<"ERC20" | "BEP20", SwapChainConfig> = {
+/** Alamat router resmi (dokumentasi Uniswap / Sushi / PancakeSwap / QuickSwap; Biswap dari BscScan "Biswap: Router"). Factory sama dengan dex-pools.ts. */
+export const SWAP_CHAINS: Record<SwapChainKey, SwapChainConfig> = {
   ERC20: {
     key: "ERC20",
     name: "Ethereum",
@@ -34,6 +46,8 @@ export const SWAP_CHAINS: Record<"ERC20" | "BEP20", SwapChainConfig> = {
       sushi: { kind: "v2", router: "0xd9e1cE17f2641f24aE83637ab66a2cca9C378B9F", factory: "0xC0AEe478e3658e2610c5F7A4A2E1777cE9e4f2Ac" },
       // Uniswap SwapRouter02 (exactInputSingle tanpa deadline di struct; deadline via multicall)
       univ3: { kind: "v3", router: "0x68b3465833fb72A70ecDF485E0e4C7bD8665Fc45", factory: "0x1F98431c8aD98523631AE4a59f267346ea31F984" },
+      // Balancer V2: swap single-pool lewat Vault.swap (GIVEN_IN); approve ke Vault.
+      balancer: { kind: "balancer", router: "0xBA12222222228d8Ba445958a75a0704d566BF2C8", factory: "" },
     },
   },
   BEP20: {
@@ -47,6 +61,20 @@ export const SWAP_CHAINS: Record<"ERC20" | "BEP20", SwapChainConfig> = {
       pancakev2: { kind: "v2", router: "0x10ED43C718714eb63d5aA57B78B54704E256024E", factory: "0xcA143Ce32Fe78f1f7019d7d551a6402fC5350c73" },
       // PancakeSwap V3 SmartRouter (antarmuka IV3SwapRouter sama dengan SwapRouter02)
       pancakev3: { kind: "v3", router: "0x13f4EA83D0bd40E75C8222255bc855a974568Dd4", factory: "0x0BFbCF9fa4f9C56B0F40a671Ad40E0805A091865" },
+      // Biswap V2 router (BiswapRouter02, router.factory() == factory). Antarmuka swapExactTokensForTokens sama dengan UniV2.
+      biswap: { kind: "v2", router: "0x3a6d8cA21D1CF76F653A67577FA0D27453350dD8", factory: "0x858E3312ed3A876947EA49d572A7C42DE08af7EE" },
+    },
+  },
+  POLYGON: {
+    key: "POLYGON",
+    name: "Polygon",
+    chainIdHex: "0x89",
+    chainId: 137,
+    nativeSymbol: "POL",
+    explorer: "https://polygonscan.com",
+    dexes: {
+      // QuickSwap V2 router (docs.quickswap.exchange, router.factory() == factory)
+      quickswapv2: { kind: "v2", router: "0xa5E0829CaCEd8fFDD4De3c43696c57F7D7A678ff", factory: "0x5757371414417b8C6CAad45bAeF941aBc7d3Ab32" },
     },
   },
 };
@@ -60,16 +88,48 @@ export const ADD_CHAIN_PARAMS: Record<string, unknown> = {
     rpcUrls: ["https://bsc-dataseed.bnbchain.org"],
     blockExplorerUrls: ["https://bscscan.com"],
   },
+  "0x89": {
+    chainId: "0x89",
+    chainName: "Polygon Mainnet",
+    nativeCurrency: { name: "POL", symbol: "POL", decimals: 18 },
+    rpcUrls: ["https://polygon-bor-rpc.publicnode.com", "https://polygon-rpc.com"],
+    blockExplorerUrls: ["https://polygonscan.com"],
+  },
 };
 
 export function getSwapDex(chain: string, dex: DexId): { chain: SwapChainConfig; dex: SwapDexConfig } | null {
-  const c = SWAP_CHAINS[chain as "ERC20" | "BEP20"];
+  const c = SWAP_CHAINS[chain as SwapChainKey];
   const d = c?.dexes[dex];
   return c && d ? { chain: c, dex: d } : null;
 }
 
-export function isSwapEligible(chain: string, dex: DexId): boolean {
-  return getSwapDex(chain, dex) != null;
+export function isSwapEligible(chain: string, dex: DexId, poolId?: string | null): boolean {
+  if (getSwapDex(chain, dex) == null) return false;
+  return dex !== "balancer" || /^0x[0-9a-fA-F]{64}$/.test(poolId ?? "");
+}
+
+/**
+ * True kalau baris pool bisa di-swap lewat tombol Swap kita (MetaMask, single pool).
+ * False untuk: DEX/chain tidak didukung (CoW, Raydium, Orca, Solana, dll),
+ * Balancer tanpa poolId 32-byte, pool untradeable, likuiditas 0/kosong, atau tidak ada quote (midUsd).
+ */
+export function isPoolSwappable(chain: string, pool: DexPoolInfo): boolean {
+  if (pool.untradeable) return false;
+  if (!isSwapEligible(chain, pool.dex, pool.poolId)) return false;
+  if (pool.liquidityUsd == null || !Number.isFinite(pool.liquidityUsd) || pool.liquidityUsd <= 0) return false;
+  if (pool.midUsd == null || !Number.isFinite(pool.midUsd) || pool.midUsd <= 0) return false;
+  if (!pool.quoteToken) return false;
+  return true;
+}
+
+/** Jumlah baris (pool + CoW) yang tidak bisa di-swap lewat tombol Swap kita. CoW selalu dihitung. */
+export function countUnswappableRows(chain: string, pools: DexPoolInfo[], hasCow: boolean): number {
+  return pools.reduce((n, p) => n + (isPoolSwappable(chain, p) ? 0 : 1), 0) + (hasCow ? 1 : 0);
+}
+
+/** Filter UI: hanya baris berflag untradeable. CoW / DEX belum didukung / likuiditas 0 tidak dihitung. */
+export function countUntradeableRows(pools: Array<{ untradeable?: boolean }>): number {
+  return pools.reduce((n, p) => n + (p.untradeable ? 1 : 0), 0);
 }
 
 export type SwapQuoteRequest = {
@@ -79,6 +139,8 @@ export type SwapQuoteRequest = {
   pool: string;
   quoteToken: string;
   feePct: number | null;
+  /** Balancer V2 poolId (bytes32). */
+  poolId?: string | null;
   side: DexSimSide;
   /** Jumlah tokenIn dalam unit manusia (string desimal). Jual = token, Beli = base pool. */
   amount: string;
@@ -94,6 +156,7 @@ export type SwapQuote = {
   pool: string;
   router: string;
   fee: number | null;
+  poolId: string | null;
   tokenIn: SwapTokenMeta;
   tokenOut: SwapTokenMeta;
   amountInRaw: string;

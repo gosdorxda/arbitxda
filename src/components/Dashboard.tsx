@@ -405,6 +405,7 @@ export function Dashboard() {
               favorites={favorites}
               loading={loadingTickers}
               onOpenOrderBook={openOrderBook}
+              viewExchange={active.id}
             />
           </>
         ) : (

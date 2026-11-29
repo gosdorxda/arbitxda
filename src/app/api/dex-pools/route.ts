@@ -21,6 +21,8 @@ export async function POST(request: Request) {
     mode?: unknown;
     side?: unknown;
     amountUsd?: unknown;
+    amount?: unknown;
+    amountUnit?: unknown;
     swap?: unknown;
     gas?: unknown;
   } = {};
@@ -60,15 +62,23 @@ export async function POST(request: Request) {
   const hintRaw = Number(body.hintUsd);
   const hintUsd = Number.isFinite(hintRaw) && hintRaw > 0 ? hintRaw : null;
   if (body.mode === "sim") {
-    // Simulasi on-demand (tooltip): side buy/sell + amountUsd, pakai base token tiap pool.
+    // Simulasi on-demand: side buy/sell + amount. Jual boleh amountUnit token (jumlah token, bukan USD).
     const side = body.side === "buy" ? "buy" : body.side === "sell" ? "sell" : null;
-    const amountRaw = Number(body.amountUsd);
+    const unit = side === "sell" && body.amountUnit === "token" ? "token" : "usd";
+    const amountSource = body.amount ?? body.amountUsd;
+    const amountStr = typeof amountSource === "string" ? amountSource.trim().replace(",", ".") : undefined;
+    const amountRaw = Number(amountStr ?? amountSource);
     if (!side || !Number.isFinite(amountRaw) || amountRaw <= 0) {
-      return reply({ ok: false, code: "bad-request", error: "side (buy/sell) dan amountUsd > 0 wajib" }, 400);
+      return reply({ ok: false, code: "bad-request", error: "side (buy/sell) dan amount > 0 wajib" }, 400);
     }
-    const amountUsd = Math.min(amountRaw, 10_000_000);
+    const amount = Math.min(amountRaw, 10_000_000);
     try {
-      const { sim, cached } = await getDexSim(chain, contract, side, amountUsd, { sizeUsd, hintUsd });
+      const { sim, cached } = await getDexSim(chain, contract, side, amount, {
+        sizeUsd,
+        hintUsd,
+        amountUnit: unit,
+        amountStr: unit === "token" ? (amountStr ?? String(amount)) : undefined,
+      });
       return reply({ ok: true, sim, cached });
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
