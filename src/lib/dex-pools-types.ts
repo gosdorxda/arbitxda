@@ -18,7 +18,8 @@ export type DexId =
   | "biswap"
   | "meteora"
   | "quickswapv2"
-  | "quickswapv3";
+  | "quickswapv3"
+  | "pancakeinf";
 
 export const DEX_LABELS: Record<DexId, string> = {
   univ2: "Uni V2",
@@ -39,6 +40,7 @@ export const DEX_LABELS: Record<DexId, string> = {
   meteora: "Meteora",
   quickswapv2: "QuickSwap V2",
   quickswapv3: "QuickSwap V3",
+  pancakeinf: "Pancake Infinity",
 };
 
 export type DexPoolInfo = {
@@ -60,6 +62,15 @@ export type DexPoolInfo = {
   reserveQuote: number | null;
   /** Estimasi likuiditas sisi base dalam USD. */
   liquidityUsd: number | null;
+  /**
+   * Estimasi likuiditas AKTIF (USD) untuk gerak harga ±2% dari L di tick saat ini (V2/V3/Algebra/V4/Infinity).
+   * Beda dengan liquidityUsd (TVL = total saldo, termasuk posisi di luar range). null = tidak bisa dihitung.
+   */
+  activeDepthUsd?: number | null;
+  /** liquidityUsd sebenarnya estimasi kedalaman (V4/Infinity singleton: saldo per pool tidak ada). */
+  liqIsDepth?: boolean;
+  /** Likuiditas aktif sangat tipis dibanding TVL, atau impact quote ukuran ref > 50%. */
+  thin?: boolean;
   /** V3: liquidity() mentah (string). */
   v3Liquidity?: string;
   /** Harga mid pool (USD per token), kalau bisa dihitung. */
@@ -70,8 +81,11 @@ export type DexPoolInfo = {
   impactPct: number | null;
   untradeable: boolean;
   note?: string;
-  /** Uniswap V4: PoolKey (pool = poolId bytes32). */
-  v4Key?: { currency0: string; currency1: string; fee: number; tickSpacing: number; hooks: string };
+  /**
+   * Uniswap V4 / PancakeSwap Infinity CL: PoolKey (pool = poolId bytes32).
+   * Infinity menambah poolManager + parameters (bytes32: bitmap hook 16 bit + tickSpacing).
+   */
+  v4Key?: { currency0: string; currency1: string; fee: number; tickSpacing: number; hooks: string; poolManager?: string; parameters?: string };
   /** THENA classic (Solidly): pair stable (true) / volatile (false). */
   stable?: boolean;
   /** Curve: index koin token (i) & base (j) di pool, uint = get_dy(uint256,...) (cryptoswap) vs int128 (stableswap). */
@@ -120,6 +134,15 @@ export type DexPoolsResponse =
 
 /** Pool di bawah likuiditas ini tidak ikut menentukan Best DEX / Gap (mid pool kering sering ngaco). */
 const SUMMARY_MIN_LIQ_USD = 1_000;
+/** Kedalaman ±2% pool full-range ≈ 1% TVL: skor kedalaman = activeDepthUsd, atau TVL × 1% kalau tidak ada. */
+const FULL_RANGE_DEPTH_RATIO = 0.01;
+
+/** Skor kedalaman yang bisa dibandingkan antar tipe pool (USD yang bisa dieksekusi untuk gerak ±2%). */
+export function poolDepthScore(p: Pick<DexPoolInfo, "activeDepthUsd" | "liquidityUsd" | "liqIsDepth">): number | null {
+  if (p.activeDepthUsd != null && Number.isFinite(p.activeDepthUsd)) return p.activeDepthUsd;
+  if (p.liquidityUsd == null || !Number.isFinite(p.liquidityUsd)) return null;
+  return p.liqIsDepth ? p.liquidityUsd : p.liquidityUsd * FULL_RANGE_DEPTH_RATIO;
+}
 
 /**
  * Best-per-DEX dari harga MID: per DEX ambil mid tertinggi di antara pool tradable yang likuiditasnya
@@ -135,10 +158,11 @@ export function summarizeMid(pools: DexPoolInfo[]): { best: DexPoolInfo | null; 
   }
   const reps: DexPoolInfo[] = [];
   for (const list of byDex.values()) {
-    const deep = list.filter((p) => (p.liquidityUsd ?? 0) >= SUMMARY_MIN_LIQ_USD);
+    // "Dalam" = kedalaman aktif setara pool full-range dengan TVL >= SUMMARY_MIN_LIQ_USD (pool tipis/out-of-range tidak ikut).
+    const deep = list.filter((p) => !p.thin && (poolDepthScore(p) ?? 0) >= SUMMARY_MIN_LIQ_USD * FULL_RANGE_DEPTH_RATIO);
     const pick = deep.length
       ? deep.reduce((a, b) => ((b.midUsd ?? 0) > (a.midUsd ?? 0) ? b : a))
-      : list.reduce((a, b) => ((b.liquidityUsd ?? -1) > (a.liquidityUsd ?? -1) ? b : a));
+      : list.reduce((a, b) => ((poolDepthScore(b) ?? -1) > (poolDepthScore(a) ?? -1) ? b : a));
     reps.push(pick);
   }
   let best: DexPoolInfo | null = null;

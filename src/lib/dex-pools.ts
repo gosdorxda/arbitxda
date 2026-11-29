@@ -10,7 +10,7 @@
 import { keccak256 } from "ethers";
 import { sleep } from "./rate-limit";
 import { detectSolanaPools, simulateSolanaPools, SOL_RPC_ENV } from "./dex-pools-solana";
-import { DEX_SIM_COW_KEY, dexPoolKey, summarizeMid } from "./dex-pools-types";
+import { DEX_SIM_COW_KEY, dexPoolKey, poolDepthScore, summarizeMid } from "./dex-pools-types";
 import { getSwapDex, parseUnitsStr, SWAP_CHAINS, SWAP_SELECTORS, type SwapChainKey, type SwapGasRequest, type SwapQuote, type SwapQuoteRequest } from "./dex-swap-types";
 import { tokenAmountToRaw, type DexCowInfo, type DexId, type DexPoolInfo, type DexPoolsResult, type DexSimAmountUnit, type DexSimResult, type DexSimRow, type DexSimSide } from "./dex-pools-types";
 
@@ -25,9 +25,36 @@ type V3Dex = { id: DexId; factory: string; quoter: string; fees: number[] };
 type SolidlyDex = { id: DexId; factory: string };
 /** Algebra (poolByPair + globalState). quoter null = tidak ada quoter resmi terdokumentasi -> simulasi '–'. */
 type AlgebraDex = { id: DexId; factory: string; quoter: string | null };
-type V4Config = { id: DexId; stateView: string; quoter: string; tiers: Array<{ fee: number; tickSpacing: number }> };
+/**
+ * kind "uni" = Uniswap V4 (PoolKey 5 field, state via StateView).
+ * kind "pcs" = PancakeSwap Infinity CL (PoolKey 6 field + poolManager + parameters, state langsung di CLPoolManager).
+ * tiers: kombinasi fee/tickSpacing yang di-probe (poolId dihitung, tanpa indexer). hooks kosong = tanpa hook.
+ * hookBitmap = getHooksRegistrationBitmap() hook (16 bit bawah parameters); fee 0x800000 = dynamic fee flag.
+ */
+type V4Tier = { fee: number; tickSpacing: number; hooks?: string; hookBitmap?: number };
+type V4Config = { id: DexId; kind: "uni" | "pcs"; stateView: string; quoter: string; poolManager?: string; tiers: V4Tier[] };
 type CurveConfig = { id: DexId; metaRegistry: string };
 
+/** PancakeSwap Infinity: hook CLDynamicFeeHook resmi (github.com/pancakeswap/infinity-dynamic-fee-hook script/config/bsc-mainnet.json). */
+const PCS_DYNAMIC_FEE_FLAG = 0x800000;
+const PCS_DYN_HOOKS = [
+  "0x32C59D556B16DB81DFc32525eFb3CB257f7e493d", // baseLpFee 0.05% (contoh BNB/CAKE di docs PancakeSwap)
+  "0x7136a877Cf751ffc7e826F64B72b3ac41ccc15EC", // baseLpFee 0.1%
+  "0x80DAf0057F5A454e70eAecD6e5F6769f563F7AC3", // baseLpFee 0.3%
+];
+const PCS_DYN_HOOK_BITMAP = 0x00c2; // afterInitialize + beforeSwap + afterSwap (dibaca on-chain)
+const PCS_INF_TIERS: V4Tier[] = [
+  // tanpa hook (fee tetap)
+  { fee: 100, tickSpacing: 1 },
+  { fee: 500, tickSpacing: 10 },
+  { fee: 2500, tickSpacing: 50 },
+  { fee: 3000, tickSpacing: 60 },
+  { fee: 10000, tickSpacing: 200 },
+  // dynamic fee hook resmi
+  ...PCS_DYN_HOOKS.flatMap((hooks) =>
+    [1, 10, 50, 100, 200].map((tickSpacing) => ({ fee: PCS_DYNAMIC_FEE_FLAG, tickSpacing, hooks, hookBitmap: PCS_DYN_HOOK_BITMAP })),
+  ),
+];
 type ChainConfig = {
   key: string; // label kontrak di tabel (hasil shortChainLabel)
   name: string;
@@ -37,9 +64,9 @@ type ChainConfig = {
   v3: V3Dex[];
   solidly: SolidlyDex[];
   algebra: AlgebraDex[];
-  v4: V4Config | null;
+  v4: V4Config[];
   curve: CurveConfig | null;
-  /** Native (address 0) untuk pool Uniswap V4 ETH. */
+  /** Native (address 0) untuk pool Uniswap V4 / PancakeSwap Infinity (ETH/BNB). */
   native: BaseToken | null;
   /** Pool V3 native/stable untuk harga native (USD). */
   nativeUsdPool: { pool: string; usdIsToken0: boolean; usdDecimals: number } | null;
@@ -70,8 +97,9 @@ const CHAINS: Record<string, ChainConfig> = {
     solidly: [],
     algebra: [],
     // docs.uniswap.org/contracts/v4/deployments (Ethereum): StateView + Quoter. Probe tier standar tanpa hook.
-    v4: {
+    v4: [{
       id: "univ4",
+      kind: "uni",
       stateView: "0x7ffe42c4a5deea5b0fec41c94c136cf115597227",
       quoter: "0x99bd42B2B22e531f283b7F8a86dFf631EB16A9D1",
       tiers: [
@@ -80,7 +108,7 @@ const CHAINS: Record<string, ChainConfig> = {
         { fee: 3000, tickSpacing: 60 },
         { fee: 10000, tickSpacing: 200 },
       ],
-    },
+    }],
     // docs.curve.finance: MetaRegistry Ethereum (AddressProvider id 7)
     curve: { id: "curve", metaRegistry: "0xF98B45FA17DE75FB1aD0e7aFD971b0ca00e379fC" },
     native: { symbol: "ETH", address: "0x0000000000000000000000000000000000000000", decimals: 18, stable: false },
@@ -109,6 +137,8 @@ const CHAINS: Record<string, ChainConfig> = {
     ],
     v3: [
       { id: "pancakev3", factory: "0x0BFbCF9fa4f9C56B0F40a671Ad40E0805A091865", quoter: "0xB048Bbc1Ee6b733FFfCFb9e9CeF7375518e25997", fees: [100, 500, 2500, 10000] },
+      // docs.uniswap.org v3 BNB deployments: UniswapV3Factory + QuoterV2
+      { id: "univ3", factory: "0xdB1d10011AD0Ff90774D0C6Bb92e5C5c8b4461F7", quoter: "0x78D78E420Da98ad378D7799bE8f4AF69033EB077", fees: [100, 500, 3000, 10000] },
     ],
     // THENA classic PairFactory (Solidly: volatile + stable)
     solidly: [{ id: "thena", factory: "0xAFD89d21BdB66d00817d4153E055830B1c2B3970" }],
@@ -118,9 +148,33 @@ const CHAINS: Record<string, ChainConfig> = {
       // THENA V3,3 = Algebra Integral (BscScan verified AlgebraFactory). Tanpa quoter resmi terdokumentasi -> mid + likuiditas saja.
       { id: "thenav3", factory: "0x30055F87716d3DFD0E5198C27024481099fB4A98", quoter: null },
     ],
-    v4: null,
+    v4: [
+      // docs.uniswap.org/contracts/v4/deployments (BNB Smart Chain 56): StateView + Quoter. Tier standar tanpa hook.
+      {
+        id: "univ4",
+        kind: "uni",
+        stateView: "0xd13dd3d6e93f276fafc9db9e6bb47c1180aee0c4",
+        quoter: "0x95C086d7fE28AdD842ee220fef225a777474d781",
+        tiers: [
+          { fee: 100, tickSpacing: 1 },
+          { fee: 500, tickSpacing: 10 },
+          { fee: 2500, tickSpacing: 50 },
+          { fee: 3000, tickSpacing: 60 },
+          { fee: 10000, tickSpacing: 200 },
+        ],
+      },
+      // developer.pancakeswap.finance/contracts/infinity/resources/addresses: CLPoolManager + CLQuoter (BNB)
+      {
+        id: "pancakeinf",
+        kind: "pcs",
+        stateView: "0xa0FfB9c1CE1Fe56963B0321B32E7A0302114058b",
+        poolManager: "0xa0FfB9c1CE1Fe56963B0321B32E7A0302114058b",
+        quoter: "0xd0737C9762912dD34c3271197E362Aa736Df0926",
+        tiers: PCS_INF_TIERS,
+      },
+    ],
     curve: null,
-    native: null,
+    native: { symbol: "BNB", address: "0x0000000000000000000000000000000000000000", decimals: 18, stable: false },
     // PancakeSwap V3 USDT/WBNB 0.01% (USDT = token0, 18 desimal di BSC)
     nativeUsdPool: { pool: "0x172fcD41E0913e95784454622d1c3724f546f849", usdIsToken0: true, usdDecimals: 18 },
     balancerVault: null,
@@ -146,7 +200,7 @@ const CHAINS: Record<string, ChainConfig> = {
     solidly: [],
     // docs.quickswap.exchange: Polygon POS V3 Algebra core factory + Quoter
     algebra: [{ id: "quickswapv3", factory: "0x411b0fAcC3489691f28ad58c47006AF5E3Ab3A28", quoter: "0xa15F0D7377B2A0C0c10db057f641beD21028FC89" }],
-    v4: null,
+    v4: [],
     curve: null,
     native: null,
     // Uniswap V3 WPOL/USDT 0.05% (WPOL = token0, USDT token1 6 desimal)
@@ -230,6 +284,8 @@ const SEL = {
   v4Slot0: "c815641c", // getSlot0(bytes32)
   v4Liquidity: "fa6793d5", // getLiquidity(bytes32)
   v4Quote: "aa9d21cb", // quoteExactInputSingle(((address,address,uint24,int24,address),bool,uint128,bytes))
+  // PancakeSwap Infinity CLQuoter
+  infQuote: "9938b8ed", // quoteExactInputSingle(((address,address,address,address,uint24,bytes32),bool,uint128,bytes))
 };
 
 const TWO_256 = BigInt(1) << BigInt(256);
@@ -304,13 +360,22 @@ function decodeString(hex: string): string | null {
   }
 }
 
-type V4Key = { currency0: string; currency1: string; fee: number; tickSpacing: number; hooks: string };
+type V4Key = { currency0: string; currency1: string; fee: number; tickSpacing: number; hooks: string; poolManager?: string; parameters?: string };
 
 function v4KeyWords(k: V4Key): string {
+  if (k.poolManager && k.parameters) {
+    // PancakeSwap Infinity PoolKey: (currency0, currency1, hooks, poolManager, fee, parameters)
+    return wordAddr(k.currency0) + wordAddr(k.currency1) + wordAddr(k.hooks) + wordAddr(k.poolManager) + wordUint(k.fee) + wordBytes32(strip0x(k.parameters).padStart(64, "0"));
+  }
   return wordAddr(k.currency0) + wordAddr(k.currency1) + wordUint(k.fee) + wordUint(k.tickSpacing) + wordAddr(k.hooks);
 }
 
-/** poolId Uniswap V4 = keccak256(abi.encode(PoolKey)). */
+/** parameters Infinity CL = bitmap hook (bit 0-15) | tickSpacing << 16. */
+function pcsClParameters(tickSpacing: number, hookBitmap: number): string {
+  return "0x" + ((BigInt(tickSpacing) << BigInt(16)) | BigInt(hookBitmap & 0xffff)).toString(16).padStart(64, "0");
+}
+
+/** poolId Uniswap V4 / Infinity = keccak256(abi.encode(PoolKey)). */
 function v4PoolId(k: V4Key): string {
   return keccak256("0x" + v4KeyWords(k));
 }
@@ -338,15 +403,19 @@ const enc = {
     "0x" + (uint ? SEL.getDyUint : SEL.getDyInt) + wordUint(i) + wordUint(j) + wordUint(dx),
   v4Slot0: (poolId: string) => "0x" + SEL.v4Slot0 + wordBytes32(poolId),
   v4Liquidity: (poolId: string) => "0x" + SEL.v4Liquidity + wordBytes32(poolId),
-  v4Quote: (key: V4Key, zeroForOne: boolean, amountIn: bigint) =>
-    "0x" +
-    SEL.v4Quote +
-    wordUint(0x20) + // offset struct (dinamis karena hookData bytes)
-    v4KeyWords(key) +
-    wordBool(zeroForOne) +
-    wordUint(amountIn) +
-    wordUint(0x100) + // offset hookData relatif awal struct (8 word)
-    wordUint(0), // hookData kosong
+  v4Quote: (key: V4Key, zeroForOne: boolean, amountIn: bigint) => {
+    const pcs = Boolean(key.poolManager && key.parameters);
+    return (
+      "0x" +
+      (pcs ? SEL.infQuote : SEL.v4Quote) +
+      wordUint(0x20) + // offset struct (dinamis karena hookData bytes)
+      v4KeyWords(key) +
+      wordBool(zeroForOne) +
+      wordUint(amountIn) +
+      wordUint(pcs ? 0x120 : 0x100) + // offset hookData relatif awal struct (Uni 8 word, Infinity 9 word)
+      wordUint(0) // hookData kosong
+    );
+  },
   queryBatchSwap: (poolId: string, amountIn: bigint, assetIn: string, assetOut: string, funds: string) => {
     // head: kind, off(swaps), off(assets), funds(4 words) => 7 words
     const headWords = 7;
@@ -490,15 +559,21 @@ async function ethCall(rpcUrl: string, to: string, data: string): Promise<string
 
 async function multicall(rpcUrl: string, cfg: ChainConfig, calls: Call[]): Promise<CallResult[]> {
   if (calls.length === 0) return [];
-  const out: CallResult[] = [];
   const CHUNK = 60;
-  for (let i = 0; i < calls.length; i += CHUNK) {
-    const chunk = calls.slice(i, i + CHUNK);
-    const raw = await ethCall(rpcUrl, cfg.multicall3, encodeAggregate3(chunk));
-    const decoded = decodeAggregate3(raw);
-    for (let j = 0; j < chunk.length; j += 1) out.push(decoded[j] ?? { success: false, data: "" });
+  const PARALLEL = 3;
+  const chunks: Call[][] = [];
+  for (let i = 0; i < calls.length; i += CHUNK) chunks.push(calls.slice(i, i + CHUNK));
+  const results: CallResult[][] = new Array(chunks.length);
+  for (let i = 0; i < chunks.length; i += PARALLEL) {
+    await Promise.all(
+      chunks.slice(i, i + PARALLEL).map(async (chunk, k) => {
+        const raw = await ethCall(rpcUrl, cfg.multicall3, encodeAggregate3(chunk));
+        const decoded = decodeAggregate3(raw);
+        results[i + k] = chunk.map((_, j) => decoded[j] ?? { success: false, data: "" });
+      }),
+    );
   }
-  return out;
+  return results.flat();
 }
 
 // ---------- angka ----------
@@ -631,12 +706,27 @@ function emptyPoolInfo(dex: DexId, pool: string, pair: string, base: BaseToken, 
   };
 }
 
-/** Estimasi nilai USD likuiditas aktif V4 untuk gerak harga ±V4_DEPTH_PCT (asumsi L konstan di rentang itu). */
+/** Estimasi nilai USD likuiditas aktif V3/V4 untuk gerak harga ±V4_DEPTH_PCT (asumsi L konstan di rentang itu). */
 function v4DepthUsd(L: bigint, sqrtX96: bigint, tokenIs0: boolean, dt: number, db: number, tokenUsd: number, baseUsdV: number): number | null {
   if (L === BigInt(0) || sqrtX96 === BigInt(0)) return null;
-  const l = Number(L);
-  const sp = Number(sqrtX96) / 2 ** 96;
-  if (!Number.isFinite(l) || !Number.isFinite(sp) || sp <= 0) return null;
+  return clDepthUsdFloat(Number(L), Number(sqrtX96) / 2 ** 96, tokenIs0, dt, db, tokenUsd, baseUsdV);
+}
+
+/** Pool dianggap tipis kalau impact quote ukuran ref > 50%. */
+const THIN_IMPACT_PCT = 50;
+/**
+ * Pool konsentrasi (V3/Algebra, TVL dari balanceOf) tipis kalau kedalaman aktif ±2% < 0,2% TVL
+ * (= 20% dari kedalaman pool full-range dengan TVL sama, yang ≈ 1% TVL). V2 tidak pernah kena (≈ 1% TVL).
+ */
+const THIN_DEPTH_OF_TVL = 0.002;
+function markThin(info: DexPoolInfo): void {
+  if (info.untradeable || info.liqIsDepth) return;
+  if (info.activeDepthUsd == null || info.liquidityUsd == null || !(info.liquidityUsd > 0)) return;
+  if (info.activeDepthUsd < info.liquidityUsd * THIN_DEPTH_OF_TVL) info.thin = true;
+}
+
+function clDepthUsdFloat(l: number, sp: number, tokenIs0: boolean, dt: number, db: number, tokenUsd: number, baseUsdV: number): number | null {
+  if (!Number.isFinite(l) || !Number.isFinite(sp) || sp <= 0 || l <= 0) return null;
   const d1Raw = l * (sp * Math.sqrt(1 + V4_DEPTH_PCT) - sp); // currency1 raw
   const d0Raw = l * (1 / (sp * Math.sqrt(1 - V4_DEPTH_PCT)) - 1 / sp); // currency0 raw
   const [dec0, dec1] = tokenIs0 ? [dt, db] : [db, dt];
@@ -694,25 +784,30 @@ export async function detectDexPools(chainKey: string, contractRaw: string, opts
     push(`${d.id}:fee:v`, { target: d.factory, data: enc.getFee(false) });
     push(`${d.id}:fee:s`, { target: d.factory, data: enc.getFee(true) });
   }
-  // Uniswap V4: PoolKey standar (tanpa hook) untuk native + base token.
-  const v4Bases = cfg.v4 ? [...(cfg.native ? [cfg.native] : []), ...bases] : [];
-  const v4Keys: Array<{ base: BaseToken; key: V4Key; id: string; tag: string }> = [];
-  if (cfg.v4) {
+  // Uniswap V4 / PancakeSwap Infinity CL: PoolKey standar (tier + hook resmi) untuk native + base token.
+  const v4Bases = cfg.v4.length ? [...(cfg.native ? [cfg.native] : []), ...bases] : [];
+  const v4Keys: Array<{ v4: V4Config; tier: V4Tier; base: BaseToken; key: V4Key; id: string; tag: string }> = [];
+  for (const v4 of cfg.v4) {
     for (const b of v4Bases) {
-      for (const t of cfg.v4.tiers) {
+      for (const t of v4.tiers) {
         const tokenIs0 = isLower(contract, b.address);
+        const hooks = t.hooks ?? ZERO_ADDRESS;
         const key: V4Key = {
           currency0: tokenIs0 ? contract : b.address,
           currency1: tokenIs0 ? b.address : contract,
           fee: t.fee,
           tickSpacing: t.tickSpacing,
-          hooks: ZERO_ADDRESS,
+          hooks,
         };
+        if (v4.kind === "pcs" && v4.poolManager) {
+          key.poolManager = v4.poolManager;
+          key.parameters = pcsClParameters(t.tickSpacing, t.hookBitmap ?? 0);
+        }
         const id = v4PoolId(key);
-        const tag = `univ4:${b.symbol}:${t.fee}`;
-        v4Keys.push({ base: b, key, id, tag });
-        push(`${tag}:slot0`, { target: cfg.v4.stateView, data: enc.v4Slot0(id) });
-        push(`${tag}:liq`, { target: cfg.v4.stateView, data: enc.v4Liquidity(id) });
+        const tag = `${v4.id}:${b.symbol}:${t.fee}:${t.tickSpacing}:${hooks.slice(0, 10)}`;
+        v4Keys.push({ v4, tier: t, base: b, key, id, tag });
+        push(`${tag}:slot0`, { target: v4.stateView, data: enc.v4Slot0(id) });
+        push(`${tag}:liq`, { target: v4.stateView, data: enc.v4Liquidity(id) });
       }
     }
   }
@@ -865,33 +960,34 @@ export async function detectDexPools(chainKey: string, contractRaw: string, opts
       }
     }
   }
-  // Uniswap V4: pool ada kalau sqrtPriceX96 != 0.
-  if (cfg.v4) {
-    for (const k of v4Keys) {
-      const s0 = get1(`${k.tag}:slot0`);
-      if (!s0?.success || s0.data.length < 256) continue;
-      const sqrt = readUint(s0.data, 0);
-      if (sqrt === BigInt(0)) continue;
-      const lpFee = Number(readUint(s0.data, 3));
-      const lr = get1(`${k.tag}:liq`);
-      const L = lr?.success ? readUint(lr.data, 0) : BigInt(0);
-      const info = emptyPoolInfo(cfg.v4.id, k.id, pairLabel(k.base), k.base, lpFee / 10_000);
-      info.poolId = k.id;
-      info.v4Key = k.key;
-      info.v3Liquidity = L.toString();
-      const tokenIs0 = k.key.currency0.toLowerCase() === tokenLc;
-      const bu = baseUsd(k.base);
-      const priceInBase = v3PriceInBase(sqrt, tokenIs0, decimals, k.base.decimals);
-      if (L === BigInt(0)) {
-        info.untradeable = true;
-        info.note = "liquidity() = 0";
-      } else if (priceInBase != null && bu != null) {
-        info.midUsd = priceInBase * bu;
-        info.liquidityUsd = v4DepthUsd(L, sqrt, tokenIs0, decimals, k.base.decimals, info.midUsd, bu);
-        info.note = `kedalaman ±${V4_DEPTH_PCT * 100}% (L aktif)`;
-      }
-      candidates.push({ base: k.base, kind: "v4", router: cfg.v4.quoter, v4L: L, info });
-    }
+  // Uniswap V4 / Infinity CL: pool ada kalau sqrtPriceX96 != 0.
+  for (const k of v4Keys) {
+    const s0 = get1(`${k.tag}:slot0`);
+    if (!s0?.success || s0.data.length < 256) continue;
+    const sqrt = readUint(s0.data, 0);
+    if (sqrt === BigInt(0)) continue;
+    const lpFee = Number(readUint(s0.data, 3));
+    const lr = get1(`${k.tag}:liq`);
+    const L = lr?.success ? readUint(lr.data, 0) : BigInt(0);
+    const info = emptyPoolInfo(k.v4.id, k.id, pairLabel(k.base), k.base, lpFee / 10_000);
+    info.poolId = k.id;
+    info.v4Key = k.key;
+    info.v3Liquidity = L.toString();
+    info.liqIsDepth = true;
+    const tokenIs0 = k.key.currency0.toLowerCase() === tokenLc;
+    const bu = baseUsd(k.base);
+    const priceInBase = v3PriceInBase(sqrt, tokenIs0, decimals, k.base.decimals);
+    const dyn = k.tier.hooks && k.tier.fee === PCS_DYNAMIC_FEE_FLAG ? "dynamic fee hook · " : "";
+    if (L === BigInt(0)) {
+      info.untradeable = true;
+      info.note = `${dyn}liquidity() = 0`;
+    } else if (priceInBase != null && bu != null) {
+      info.midUsd = priceInBase * bu;
+      info.liquidityUsd = v4DepthUsd(L, sqrt, tokenIs0, decimals, k.base.decimals, info.midUsd, bu);
+      info.activeDepthUsd = info.liquidityUsd;
+      info.note = `${dyn}kedalaman ±${V4_DEPTH_PCT * 100}% (L aktif)`;
+    } else if (dyn) info.note = dyn.replace(/ · $/, "");
+    candidates.push({ base: k.base, kind: "v4", router: k.v4.quoter, v4L: L, info });
   }
 
   // Balancer: pool yang berisi token + salah satu base token.
@@ -1002,6 +1098,12 @@ export async function detectDexPools(chainKey: string, contractRaw: string, opts
         // Solidly stable: kurva x³y+y³x -> mid dari quote kecil (ronde 3), bukan rasio reserve.
         if (!c.info.stable) c.info.midUsd = (c.info.reserveQuote / c.info.reserveToken) * bu;
         c.info.liquidityUsd = c.info.reserveQuote * bu * 2;
+        // x*y=k = posisi full-range: L = sqrt(r0*r1), sqrtP = sqrt(r1/r0) -> kedalaman ±2% sama rumusnya dengan V3.
+        if (!c.info.stable && c.info.midUsd != null) {
+          const r0n = Number(tokenIs0 ? rt : rb);
+          const r1n = Number(tokenIs0 ? rb : rt);
+          c.info.activeDepthUsd = clDepthUsdFloat(Math.sqrt(r0n * r1n), Math.sqrt(r1n / r0n), tokenIs0, decimals, c.base.decimals, c.info.midUsd, bu);
+        }
       }
     } else if (m.kind === "swapFee") {
       if (r.success && r.data.length >= 64) c.info.feePct = Number(readUint(r.data, 0)) / 10;
@@ -1055,26 +1157,38 @@ export async function detectDexPools(chainKey: string, contractRaw: string, opts
   });
   for (const [c, sqrt] of v3Sqrt) {
     const bu = baseUsd(c.base);
-    const priceInBase = v3PriceInBase(sqrt, isLower(contract, c.base.address), decimals, c.base.decimals);
+    const tokenIs0 = isLower(contract, c.base.address);
+    const priceInBase = v3PriceInBase(sqrt, tokenIs0, decimals, c.base.decimals);
     if (priceInBase != null && bu != null && !c.info.untradeable) {
       c.info.midUsd = priceInBase * bu;
       if (c.info.liquidityUsd != null && c.info.reserveToken != null) {
         c.info.liquidityUsd += c.info.reserveToken * c.info.midUsd;
       }
+      // Likuiditas AKTIF (L di tick sekarang) untuk ±2%; balanceOf di atas = TVL termasuk posisi di luar range.
+      const L = c.info.v3Liquidity ? BigInt(c.info.v3Liquidity) : BigInt(0);
+      c.info.activeDepthUsd = L > BigInt(0) ? (v4DepthUsd(L, sqrt, tokenIs0, decimals, c.base.decimals, c.info.midUsd, bu) ?? 0) : 0;
     }
   }
 
   // ---- Harga referensi untuk ukuran trade ----
+  // Tandai pool konsentrasi (V3/Algebra) yang likuiditas aktifnya jauh di bawah TVL (mis. hampir semua posisi out-of-range).
+  for (const c of candidates) markThin(c.info);
   let refUsd: number | null = null;
   let refSource: string | null = null;
-  let bestLiq = 0;
-  for (const c of candidates) {
-    if (c.info.untradeable || c.info.midUsd == null || c.info.liquidityUsd == null) continue;
-    if (c.info.liquidityUsd > bestLiq) {
-      bestLiq = c.info.liquidityUsd;
-      refUsd = c.info.midUsd;
-      refSource = `${c.info.dex} ${c.info.pair}${c.info.feePct != null ? ` ${c.info.feePct}%` : ""}`;
+  // Pilih pool dengan kedalaman AKTIF terbesar (bukan TVL), pool tipis dilewati kalau ada alternatif.
+  let bestScore = 0;
+  for (const thinPass of [false, true]) {
+    for (const c of candidates) {
+      if (c.info.untradeable || c.info.midUsd == null || Boolean(c.info.thin) !== thinPass) continue;
+      const score = poolDepthScore(c.info);
+      if (score == null) continue;
+      if (score > bestScore) {
+        bestScore = score;
+        refUsd = c.info.midUsd;
+        refSource = `${c.info.dex} ${c.info.pair}${c.info.feePct != null ? ` ${c.info.feePct}%` : ""}`;
+      }
     }
+    if (refUsd != null) break;
   }
   if (refUsd == null && opts.hintUsd && opts.hintUsd > 0) {
     refUsd = opts.hintUsd;
@@ -1169,6 +1283,7 @@ export async function detectDexPools(chainKey: string, contractRaw: string, opts
       const ref =
         so && so > BigInt(0) && inSmallHuman > 0 ? (toHuman(so, c.base.decimals) * bu) / inSmallHuman : c.info.midUsd;
       if (ref && ref > 0) c.info.impactPct = Math.max(0, ((ref - c.info.execUsd) / ref) * 100);
+      if (c.info.impactPct != null && c.info.impactPct > THIN_IMPACT_PCT) c.info.thin = true;
       if (c.info.midUsd == null && so && so > BigInt(0) && inSmallHuman > 0) {
         c.info.midUsd = (toHuman(so, c.base.decimals) * bu) / inSmallHuman;
       }
@@ -1212,6 +1327,7 @@ export async function detectDexPools(chainKey: string, contractRaw: string, opts
     "univ2",
     "sushi",
     "curve",
+    "pancakeinf",
     "pancakev3",
     "pancakev2",
     "thenav3",
@@ -1320,7 +1436,7 @@ export async function simulateDexPools(
     else if (cfg.solidly.some((d) => d.id === p.dex)) jobs.push({ key, p, base, kind: "solidly" });
     else if (alg?.quoter) jobs.push({ key, p, base, kind: "algebra", quoter: alg.quoter });
     else if (alg) rows[key] = { execUsd: null, impactPct: null, result: null, note: `${p.dex === "thenav3" ? "THENA V3" : "Algebra"}: tanpa quoter resmi` };
-    else if (cfg.v4 && p.dex === cfg.v4.id && p.v4Key) jobs.push({ key, p, base, kind: "v4", quoter: cfg.v4.quoter });
+    else if (p.v4Key && cfg.v4.some((d) => d.id === p.dex)) jobs.push({ key, p, base, kind: "v4", quoter: cfg.v4.find((d) => d.id === p.dex)!.quoter });
     else if (cfg.curve && p.dex === cfg.curve.id && p.curveIdx) jobs.push({ key, p, base, kind: "curve" });
   }
 

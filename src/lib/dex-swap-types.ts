@@ -61,6 +61,8 @@ export const SWAP_CHAINS: Record<SwapChainKey, SwapChainConfig> = {
       pancakev2: { kind: "v2", router: "0x10ED43C718714eb63d5aA57B78B54704E256024E", factory: "0xcA143Ce32Fe78f1f7019d7d551a6402fC5350c73" },
       // PancakeSwap V3 SmartRouter (antarmuka IV3SwapRouter sama dengan SwapRouter02)
       pancakev3: { kind: "v3", router: "0x13f4EA83D0bd40E75C8222255bc855a974568Dd4", factory: "0x0BFbCF9fa4f9C56B0F40a671Ad40E0805A091865" },
+      // Uniswap V3 BNB: SwapRouter02 + UniswapV3Factory (docs.uniswap.org v3 BNB deployments), pola sama dengan ETH univ3.
+      univ3: { kind: "v3", router: "0xB971eF87ede563556b2ED4b1C0b0019111Dd85d2", factory: "0xdB1d10011AD0Ff90774D0C6Bb92e5C5c8b4461F7" },
       // Biswap V2 router (BiswapRouter02, router.factory() == factory). Antarmuka swapExactTokensForTokens sama dengan UniV2.
       biswap: { kind: "v2", router: "0x3a6d8cA21D1CF76F653A67577FA0D27453350dD8", factory: "0x858E3312ed3A876947EA49d572A7C42DE08af7EE" },
     },

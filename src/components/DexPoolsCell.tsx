@@ -483,10 +483,13 @@ function CopyAddr({ address, label }: { address: string; label?: ReactNode }) {
 
 /** Link halaman pool/DEX. Format yang tidak bisa diverifikasi -> explorer (Etherscan/BscScan/PolygonScan/Solscan). */
 function dexPoolUrl(p: DexPoolInfo, chain: string): string {
+  const uniNet = chain === "POLYGON" ? "polygon" : chain === "BEP20" ? "bnb" : "ethereum";
   if (p.dex === "univ3" || p.dex === "univ2") {
-    return `https://app.uniswap.org/explore/pools/${chain === "POLYGON" ? "polygon" : "ethereum"}/${p.pool}`;
+    return `https://app.uniswap.org/explore/pools/${uniNet}/${p.pool}`;
   }
-  if (p.dex === "univ4") return `https://app.uniswap.org/explore/pools/ethereum/${p.poolId ?? p.pool}`;
+  if (p.dex === "univ4") return `https://app.uniswap.org/explore/pools/${uniNet}/${p.poolId ?? p.pool}`;
+  // Halaman pool resmi PancakeSwap (format dari docs Infinity: /liquidity/pool/bsc/<poolId>)
+  if (p.dex === "pancakeinf") return `https://pancakeswap.finance/liquidity/pool/bsc/${p.poolId ?? p.pool}`;
   if (p.dex === "sushi") return `https://www.sushi.com/ethereum/pool/v2/${p.pool}`;
   if (p.dex === "balancer" && p.poolId) return `https://balancer.fi/pools/ethereum/v2/${p.poolId}`;
   if (p.dex === "orca") return `https://www.orca.so/pools/${p.pool}`;
@@ -665,6 +668,7 @@ const DEX_LOGO: Record<DexId, string> = {
   meteora: "meteora.png",
   quickswapv2: "quickswap.png",
   quickswapv3: "quickswap.png",
+  pancakeinf: "pancakeswap.svg",
 };
 
 /** Label versi hanya untuk DEX yang punya beberapa versi (ikon sama); DEX lain cukup ikon. THENA Fusion = "F". */
@@ -679,6 +683,7 @@ const DEX_VER: Partial<Record<DexId, string>> = {
   thenav3: "V3",
   quickswapv2: "V2",
   quickswapv3: "V3",
+  pancakeinf: "INF",
 };
 
 function DexLogo({ dex }: { dex: DexId }) {
@@ -711,7 +716,7 @@ function DexNameLink({ dex, href, title }: { dex: DexId; href: string; title?: s
   );
 }
 
-type DexPopColId = "dex" | "pair" | "pool" | "fee" | "reserve" | "liq" | "price" | "status" | "swap";
+type DexPopColId = "dex" | "pair" | "pool" | "fee" | "reserve" | "liq" | "active" | "price" | "status" | "swap";
 type DexPopColVisibility = Record<DexPopColId, boolean>;
 const DEX_POP_COLUMNS: Array<{ id: DexPopColId; label: string; locked?: boolean }> = [
   { id: "dex", label: "DEX", locked: true },
@@ -719,7 +724,8 @@ const DEX_POP_COLUMNS: Array<{ id: DexPopColId; label: string; locked?: boolean 
   { id: "pool", label: "Pool" },
   { id: "fee", label: "Fee" },
   { id: "reserve", label: "Reserve" },
-  { id: "liq", label: "Likuiditas" },
+  { id: "liq", label: "TVL (Likuiditas)" },
+  { id: "active", label: "Liq aktif" },
   { id: "price", label: "Harga" },
   { id: "status", label: "Status" },
   { id: "swap", label: "Swap" },
@@ -732,6 +738,7 @@ const DEX_POP_COLS_DEFAULT: DexPopColVisibility = {
   fee: true,
   reserve: true,
   liq: true,
+  active: true,
   price: true,
   status: true,
   swap: true,
@@ -748,6 +755,25 @@ function parseDexPopCols(raw: unknown): DexPopColVisibility | null {
 }
 
 const HIDE_UNSWAP_KEY = "arbit-pool-hide-unswappable-v1";
+
+const LIQ_ACTIVE_TIP =
+  "Estimasi likuiditas aktif: nilai USD yang bisa dieksekusi untuk gerak harga ±2% dari L di tick sekarang (V2/V3/V4/Infinity). TVL bisa besar tapi likuiditas aktif kecil kalau posisi di luar range.";
+const THIN_SIM_IMPACT_PCT = 50;
+
+function isThinRow(p: DexPoolInfo, row: DexSimRow | null | undefined): boolean {
+  if (p.untradeable) return false;
+  return Boolean(p.thin) || (row?.impactPct != null && row.impactPct > THIN_SIM_IMPACT_PCT);
+}
+
+function thinTitle(p: DexPoolInfo, row: DexSimRow | null | undefined): string {
+  const parts: string[] = [];
+  if (p.activeDepthUsd != null && p.liquidityUsd != null && !p.liqIsDepth && p.activeDepthUsd < p.liquidityUsd * 0.002) {
+    parts.push(`Likuiditas aktif ${formatUsdCompact(p.activeDepthUsd)} jauh di bawah TVL ${formatUsdCompact(p.liquidityUsd)} (posisi di luar range)`);
+  }
+  if (p.impactPct != null && p.impactPct > THIN_SIM_IMPACT_PCT) parts.push(`impact quote ukuran ref ${p.impactPct.toFixed(1)}%`);
+  if (row?.impactPct != null && row.impactPct > THIN_SIM_IMPACT_PCT) parts.push(`impact simulasi ${row.impactPct.toFixed(1)}%`);
+  return parts.length ? parts.join(" · ") : "Likuiditas aktif tipis";
+}
 
 function DexPopHead({
   symbol,
@@ -1161,7 +1187,16 @@ export function DexTooltip({
               {showDexCol("pool") ? <th>Pool</th> : null}
               {showDexCol("fee") ? <th className="num">Fee</th> : null}
               {showDexCol("reserve") ? <th className="num">Reserve</th> : null}
-              {showDexCol("liq") ? <th className="num">Likuiditas</th> : null}
+              {showDexCol("liq") ? (
+                <th className="num" title="TVL: total saldo pool, termasuk posisi di luar range (V3) — belum tentu bisa dieksekusi">
+                  TVL
+                </th>
+              ) : null}
+              {showDexCol("active") ? (
+                <th className="num" title={LIQ_ACTIVE_TIP}>
+                  Liq aktif
+                </th>
+              ) : null}
               {showDexCol("price") ? <th className="num" title="Harga mid (spot) pool, tanpa slippage">Harga</th> : null}
               {showSim ? (
                 <>
@@ -1214,7 +1249,25 @@ export function DexTooltip({
                     </td>
                   ) : null}
                   {showDexCol("liq") ? (
-                    <td className="num">{p.liquidityUsd != null ? formatUsdCompact(p.liquidityUsd) : "–"}</td>
+                    p.liqIsDepth ? (
+                      <td className="num muted" title="V4/Infinity (singleton): saldo per pool tidak tersedia — lihat Liq aktif">
+                        –
+                      </td>
+                    ) : (
+                      <td className="num" title="Total saldo termasuk di luar range">
+                        {p.liquidityUsd != null ? formatUsdCompact(p.liquidityUsd) : "–"}
+                      </td>
+                    )
+                  ) : null}
+                  {showDexCol("active") ? (
+                    <td className="num" title={LIQ_ACTIVE_TIP}>
+                      {p.activeDepthUsd != null ? formatUsdCompact(p.activeDepthUsd) : "–"}
+                      {isThinRow(p, row) ? (
+                        <span className="dex-thin-badge" title={thinTitle(p, row)}>
+                          ⚠ tipis
+                        </span>
+                      ) : null}
+                    </td>
                   ) : null}
                   {showDexCol("price") ? (
                     <td className="num">{p.midUsd != null ? fmtUsdPrice(p.midUsd) : "–"}</td>
@@ -1257,7 +1310,12 @@ export function DexTooltip({
                           Swap
                         </button>
                       ) : (
-                        <span className="muted">–</span>
+                        <span
+                          className="muted"
+                          title={p.untradeable ? "Pool untradeable" : "Sim-only: swap langsung belum didukung untuk DEX/pool ini"}
+                        >
+                          –
+                        </span>
                       )}
                     </td>
                   ) : null}
@@ -1286,6 +1344,7 @@ export function DexTooltip({
                 {showDexCol("fee") ? <td className="num">–</td> : null}
                 {showDexCol("reserve") ? <td className="num">–</td> : null}
                 {showDexCol("liq") ? <td className="num">–</td> : null}
+                {showDexCol("active") ? <td className="num">–</td> : null}
                 {showDexCol("price") ? (
                   <td className="num" title="Quote CoW indikatif (dipakai sebagai harga mid)">
                     {fmtUsdPrice(result.cow.execUsd)}
