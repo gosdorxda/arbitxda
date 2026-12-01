@@ -4,7 +4,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { AlsoOnCell } from "@/components/AlsoOnCell";
 import { DepthCell, DepthProvider, DepthStatusBar } from "@/components/DepthBar";
 import { useVisibleDepth } from "@/components/useVisibleDepth";
-import { DexPoolsCell, DexPoolsProvider, pickDexContract, useDexPools, type DexTarget } from "@/components/DexPoolsCell";
+import { DexPoolsCell, DexPoolsLogPanel, DexPoolsProvider, pickDexContract, useDexPools, type DexTarget } from "@/components/DexPoolsCell";
 import { buildAlsoOnIndex, peersForRow, type TickerTableRow } from "@/lib/also-on";
 import {
   columnFilteringFeature,
@@ -1244,6 +1244,7 @@ export function TickersTable({
       </div>
 
       {depthEnabled ? <DepthStatusBar /> : null}
+      <DexPoolsLogPanel enabled={dexEnabled} />
 
       <div className="tickers-scroll min-h-0 flex-1 overflow-auto">
         <table className="tickers-table w-full border-separate border-spacing-0 text-left">

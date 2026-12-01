@@ -15,13 +15,19 @@ import fs from "node:fs";
 import path from "node:path";
 import { midPrice, spreadPct } from "@/lib/calc";
 import { getLatestTickers } from "@/lib/db";
+import type { AlsoOnPeer } from "@/lib/also-on";
+import { shortChainLabel } from "@/lib/contracts";
+import { SOL_STABLES } from "@/lib/dex-stable-tokens";
+import { getAdapter, hasAdapter } from "@/lib/exchanges/registry";
 import { getSpotUrl } from "@/lib/exchanges/spot-urls";
 import { CRYPTO_KEEP, EQUITY_TICKERS, isTokenizedStock } from "@/lib/exchanges/stock-filter";
 import { ExchangeApiError, fetchJson } from "@/lib/http";
 import type {
   ManifestCexGap,
   ManifestDepthItem,
+  ManifestListing,
   ManifestMarket,
+  ManifestMatchKind,
   ManifestOrderBook,
   ManifestSnapshot,
   ManifestSolRate,
@@ -39,10 +45,16 @@ const DEPTH_ERROR_TTL_MS = 15_000;
 const TICKERS_TIMEOUT_MS = 20_000;
 const METADATA_TIMEOUT_MS = 20_000;
 const DEPTH_TIMEOUT_MS = 12_000;
-const DEPTH_CONCURRENCY = 3;
+const DEPTH_CONCURRENCY = 6;
 const DEPTH_MAX_MARKETS = 80;
-/** CoinGecko-style depth: total levels, split evenly, so 10 => 5 bids + 5 asks. */
-const DEPTH_LEVELS = 10;
+/**
+ * Official /orderbook `depth` = total levels split evenly. 40 => up to 20 bids + 20 asks,
+ * so the ±2% band can be measured; the bar itself still uses the top 5 per side.
+ */
+const DEPTH_LEVELS = 40;
+const DEPTH_TOP_LEVELS = 5;
+const DEPTH_BAND_PCT = 2;
+const DEPTH_OUTLIER_PCT = 50;
 /** Official /orderbook depth is total levels split evenly; 40 => 20 bids + 20 asks. */
 export const MANIFEST_BOOK_LEVELS = 20;
 const BOOK_DEPTH_PARAM = MANIFEST_BOOK_LEVELS * 2;
@@ -172,6 +184,7 @@ let lastGoodMetadata: CacheBox<Map<string, [string, string]>> | null = null;
 let diskSnapshotLoaded = false;
 let refreshInFlight: Promise<void> | null = null;
 let lastRefreshError: string | null = null;
+let lastRefreshAttemptAt: number | null = null;
 
 function manifestSnapshotPath(): string {
   return path.resolve(process.cwd(), "data", "manifest-snapshot.json");
@@ -199,6 +212,11 @@ function asFinite(value: unknown): number | null {
   return null;
 }
 
+function asPositive(value: unknown): number | null {
+  const n = asFinite(value);
+  return n != null && n > 0 ? n : null;
+}
+
 function asText(value: unknown): string | null {
   if (typeof value !== "string") return null;
   const text = value.trim();
@@ -224,12 +242,14 @@ function parseTickers(data: unknown): ParsedTicker[] {
       tickerId,
       baseMint,
       quoteMint,
-      last: asFinite(row.last_price),
-      bid: asFinite(row.bid),
-      ask: asFinite(row.ask),
+      // /tickers sends 0 for "no trade yet" / empty side and liquidity_in_usd is always 0;
+      // keep those as null so the UI shows "-" instead of a fake 0 price.
+      last: asPositive(row.last_price),
+      bid: asPositive(row.bid),
+      ask: asPositive(row.ask),
       baseVolume: asFinite(row.base_volume),
       quoteVolume: asFinite(row.target_volume),
-      liquidityUsd: asFinite(row.liquidity_in_usd),
+      liquidityUsd: asPositive(row.liquidity_in_usd),
     });
   }
   return out;
@@ -295,12 +315,12 @@ function reviveTickers(data: unknown): ParsedTicker[] | null {
       tickerId,
       baseMint,
       quoteMint,
-      last: asFinite(rec.last),
-      bid: asFinite(rec.bid),
-      ask: asFinite(rec.ask),
+      last: asPositive(rec.last),
+      bid: asPositive(rec.bid),
+      ask: asPositive(rec.ask),
       baseVolume: asFinite(rec.baseVolume),
       quoteVolume: asFinite(rec.quoteVolume),
-      liquidityUsd: asFinite(rec.liquidityUsd),
+      liquidityUsd: asPositive(rec.liquidityUsd),
     });
   }
   return out.length > 0 ? out : null;
@@ -408,6 +428,7 @@ async function refreshManifestFromUpstream(): Promise<void> {
 
 function startManifestRefresh(): Promise<void> {
   if (refreshInFlight) return refreshInFlight;
+  lastRefreshAttemptAt = nowMs();
   const run = refreshManifestFromUpstream()
     .then(() => {
       lastRefreshError = null;
@@ -538,9 +559,19 @@ function symbolForMint(
   return shortFallback(mint);
 }
 
+/**
+ * Reference price for one market: last trade, unless the live book is two-sided
+ * and the last trade sits outside [bid, ask] (stale print) — then the book mid.
+ * Falls back to mid when there was never a trade.
+ */
 function marketPrice(ticker: ParsedTicker): number | null {
-  if (ticker.last != null && ticker.last > 0) return ticker.last;
-  return midPrice(ticker.bid, ticker.ask);
+  const mid = midPrice(ticker.bid, ticker.ask);
+  const last = ticker.last != null && ticker.last > 0 ? ticker.last : null;
+  if (last == null) return mid;
+  if (mid != null && ticker.bid != null && ticker.ask != null && (last < ticker.bid || last > ticker.ask)) {
+    return mid;
+  }
+  return last;
 }
 
 /**
@@ -704,10 +735,15 @@ export function buildUsdRates(tickers: ParsedTicker[], solUsd?: number | null): 
   const rates = new Map<string, number>();
   rates.set(USDC_MINT, 1);
   rates.set(USDT_MINT, 1);
+  // Official Solana USD stablecoin mints (PYUSD, USDG, USD1, USDS, CASH, JupUSD, FDUSD) = $1,
+  // instead of deriving them from whatever thin Manifest market lists them first.
+  for (const stable of SOL_STABLES) rates.set(stable.address, 1);
   if (solUsd != null && solUsd > 0) rates.set(SOL_MINT, solUsd);
+  // Most-traded markets first so a mint's USD rate comes from its deepest route, not a dust pair.
   const edges = tickers
     .map((ticker) => ({ ticker, price: marketPrice(ticker) }))
-    .filter((row): row is { ticker: ParsedTicker; price: number } => row.price != null && row.price > 0);
+    .filter((row): row is { ticker: ParsedTicker; price: number } => row.price != null && row.price > 0)
+    .sort((a, b) => (b.ticker.quoteVolume ?? 0) - (a.ticker.quoteVolume ?? 0));
 
   for (let pass = 0; pass < 5; pass += 1) {
     let added = 0;
@@ -737,49 +773,152 @@ function volumeUsd(ticker: ParsedTicker, quoteUsd: number | undefined, lastUsd: 
   return null;
 }
 
-type CexRef = {
-  exchange: string;
-  base: string;
-  quote: string;
-  rawSymbol: string;
-  priceUsd: number;
-  volume: number;
-  contracts: ReturnType<typeof getLatestTickers>[number]["contracts"];
+type DbRow = ReturnType<typeof getLatestTickers>[number];
+
+type ListingIndex = {
+  bySymbol: Map<string, DbRow[]>;
+  byMint: Map<string, DbRow[]>;
+  names: Map<string, string>;
 };
 
-function buildCexIndex(): Map<string, CexRef> {
-  const index = new Map<string, CexRef>();
-  let rows: ReturnType<typeof getLatestTickers> = [];
+function exchangeDisplayName(id: string, names: Map<string, string>): string {
+  const hit = names.get(id);
+  if (hit) return hit;
+  let name = id;
+  try {
+    if (hasAdapter(id)) name = getAdapter(id).name || id;
+  } catch {
+    name = id;
+  }
+  names.set(id, name);
+  return name;
+}
+
+function solContractsOf(row: DbRow): string[] {
+  const out: string[] = [];
+  for (const item of row.contracts ?? []) {
+    const addr = (item.contract ?? "").trim();
+    if (!addr || !isSolanaAddress(addr)) continue;
+    if (shortChainLabel(item.chain ?? "") !== "SOL") continue;
+    out.push(addr);
+  }
+  return out;
+}
+
+/**
+ * Index of the scanner DB (same rows as the main table): by base symbol and by
+ * Solana contract (exact mint, case-sensitive). Only USDT/USD quotes (DB rule) and,
+ * when ENABLED_EXCHANGES is set, only enabled exchanges.
+ */
+function buildListingIndex(): ListingIndex {
+  const index: ListingIndex = { bySymbol: new Map(), byMint: new Map(), names: new Map() };
+  let rows: DbRow[] = [];
   try {
     rows = getLatestTickers();
   } catch (error) {
     console.warn("[manifest] gagal baca ticker CEX dari DB:", error instanceof Error ? error.message : error);
     return index;
   }
+  const enabledRaw = process.env.ENABLED_EXCHANGES?.trim();
+  const enabled = enabledRaw
+    ? new Set(enabledRaw.split(",").map((item) => item.trim().toLowerCase()).filter(Boolean))
+    : null;
   for (const row of rows) {
+    if (enabled && !enabled.has(row.exchange.toLowerCase())) continue;
     const quote = (row.quote ?? "").trim().toUpperCase();
     if (quote !== "USDT" && quote !== "USD") continue;
     const symbol = (row.base ?? "").trim().toUpperCase();
-    if (!symbol) continue;
-    const price = midPrice(row.bid, row.ask) ?? (row.last != null && row.last > 0 ? row.last : null);
-    if (price == null || price <= 0) continue;
-    const volume = row.quote_volume_24h ?? 0;
-    const current = index.get(symbol);
-    const preferUsdt = quote === "USDT" && current?.quote !== "USDT";
-    const betterVolume = current != null && quote === current.quote && volume > current.volume;
-    if (!current || preferUsdt || betterVolume) {
-      index.set(symbol, {
-        exchange: row.exchange,
-        base: row.base,
-        quote,
-        rawSymbol: row.raw_symbol,
-        priceUsd: price,
-        volume,
-        contracts: row.contracts,
-      });
+    if (symbol) {
+      const list = index.bySymbol.get(symbol);
+      if (list) list.push(row);
+      else index.bySymbol.set(symbol, [row]);
+    }
+    for (const mint of solContractsOf(row)) {
+      const list = index.byMint.get(mint);
+      if (list) {
+        if (!list.includes(row)) list.push(row);
+      } else index.byMint.set(mint, [row]);
     }
   }
   return index;
+}
+
+function dbRowPrice(row: DbRow): number | null {
+  const price = midPrice(row.bid, row.ask) ?? (row.last != null && row.last > 0 ? row.last : null);
+  return price != null && price > 0 ? price : null;
+}
+
+function preferRow(a: DbRow, b: DbRow): DbRow {
+  const qa = (a.quote ?? "").toUpperCase() === "USDT" ? 0 : 1;
+  const qb = (b.quote ?? "").toUpperCase() === "USDT" ? 0 : 1;
+  if (qa !== qb) return qa < qb ? a : b;
+  return (b.quote_volume_24h ?? 0) > (a.quote_volume_24h ?? 0) ? b : a;
+}
+
+const MATCH_RANK: Record<ManifestMatchKind, number> = { contract: 0, symbol: 1, mismatch: 2 };
+
+/** 1 listing per exchange: contract match first, then same symbol (marked symbol / mismatch). */
+function listingsForToken(
+  index: ListingIndex,
+  baseMint: string,
+  symbol: string,
+  priceUsd: number | null,
+): ManifestListing[] {
+  const picked = new Map<string, { row: DbRow; kind: ManifestMatchKind }>();
+  for (const row of index.byMint.get(baseMint) ?? []) {
+    const current = picked.get(row.exchange);
+    picked.set(row.exchange, { row: current ? preferRow(current.row, row) : row, kind: "contract" });
+  }
+  const sym = symbol.trim().toUpperCase();
+  if (sym) {
+    for (const row of index.bySymbol.get(sym) ?? []) {
+      const current = picked.get(row.exchange);
+      if (current?.kind === "contract") continue;
+      const sol = solContractsOf(row);
+      const kind: ManifestMatchKind = sol.length > 0 && !sol.includes(baseMint) ? "mismatch" : "symbol";
+      if (!current || MATCH_RANK[kind] < MATCH_RANK[current.kind]) {
+        picked.set(row.exchange, { row, kind });
+      } else if (MATCH_RANK[kind] === MATCH_RANK[current.kind]) {
+        picked.set(row.exchange, { row: preferRow(current.row, row), kind });
+      }
+    }
+  }
+  const out: ManifestListing[] = [];
+  for (const [exchange, { row, kind }] of picked) {
+    const last = dbRowPrice(row);
+    const peer: AlsoOnPeer = {
+      exchange,
+      exchangeName: exchangeDisplayName(exchange, index.names),
+      rawSymbol: row.raw_symbol,
+      base: row.base,
+      quote: row.quote,
+      last: row.last,
+      bid: row.bid,
+      ask: row.ask,
+      change24hPct: row.change_24h_pct,
+      spreadPct: row.spread_pct,
+      quoteVolume24h: row.quote_volume_24h,
+      depositEnabled: row.deposit_enabled,
+      withdrawEnabled: row.withdraw_enabled,
+      chainstatusRaw: row.chainstatus_raw ?? null,
+      // Spot links only need contracts for binance-alpha; keep the payload small otherwise.
+      contracts: exchange === "binance-alpha" ? row.contracts ?? null : null,
+      gapPct: priceUsd != null && priceUsd > 0 && last != null ? ((last - priceUsd) / priceUsd) * 100 : null,
+      matchKind: kind,
+    };
+    out.push(peer as ManifestListing);
+  }
+  out.sort((a, b) => {
+    const rank = MATCH_RANK[a.matchKind] - MATCH_RANK[b.matchKind];
+    if (rank !== 0) return rank;
+    return (b.quoteVolume24h ?? 0) - (a.quoteVolume24h ?? 0);
+  });
+  return out;
+}
+
+function dbPeerPrice(peer: AlsoOnPeer): number | null {
+  const price = midPrice(peer.bid, peer.ask) ?? (peer.last != null && peer.last > 0 ? peer.last : null);
+  return price != null && price > 0 ? price : null;
 }
 
 function pickTokenPriceUsd(markets: ManifestMarket[]): number | null {
@@ -800,7 +939,7 @@ export function buildManifestGroups(
   solUsd?: number | null,
 ): { tokens: ManifestTokenGroup[]; keptMarkets: number; droppedStockMarkets: number } {
   const rates = buildUsdRates(tickers, solUsd);
-  const cex = buildCexIndex();
+  const listingIndex = buildListingIndex();
   const mintSymbols = new Map<string, string>();
 
   for (const ticker of tickers) {
@@ -860,19 +999,26 @@ export function buildManifestGroups(
     const symbol = markets[0]?.baseSymbol ?? shortFallback(baseMint);
     const volume24hUsd = markets.reduce((sum, market) => sum + (market.volume24hUsd ?? 0), 0);
     const priceUsd = pickTokenPriceUsd(markets);
-    const cexRef = cex.get(symbol.trim().toUpperCase());
+    const listings = listingsForToken(listingIndex, baseMint, symbol, priceUsd);
     let cexGap: ManifestCexGap | null = null;
-    if (priceUsd != null && priceUsd > 0 && cexRef && cexRef.priceUsd > 0) {
+    // Gap CEX: contract match first (same mint), else a symbol-only match; never a known mismatch.
+    const ref =
+      listings.find((item) => item.matchKind === "contract" && dbPeerPrice(item) != null) ??
+      listings.find((item) => item.matchKind === "symbol" && dbPeerPrice(item) != null) ??
+      null;
+    const refPrice = ref ? dbPeerPrice(ref) : null;
+    if (priceUsd != null && priceUsd > 0 && ref && refPrice != null) {
       cexGap = {
         symbol: symbol.trim().toUpperCase(),
-        exchange: cexRef.exchange,
-        quote: cexRef.quote,
-        rawSymbol: cexRef.rawSymbol,
-        spotUrl: getSpotUrl(cexRef.exchange, cexRef.base, cexRef.quote, cexRef.rawSymbol, cexRef.contracts),
-        cexPriceUsd: cexRef.priceUsd,
+        exchange: ref.exchange,
+        quote: ref.quote,
+        rawSymbol: ref.rawSymbol,
+        spotUrl: getSpotUrl(ref.exchange, ref.base, ref.quote, ref.rawSymbol, ref.contracts),
+        cexPriceUsd: refPrice,
         manifestPriceUsd: priceUsd,
-        gapPct: ((priceUsd - cexRef.priceUsd) / cexRef.priceUsd) * 100,
-        symbolMatchOnly: true,
+        gapPct: ((priceUsd - refPrice) / refPrice) * 100,
+        symbolMatchOnly: ref.matchKind !== "contract",
+        matchKind: ref.matchKind,
       };
     }
     tokens.push({
@@ -883,6 +1029,10 @@ export function buildManifestGroups(
       volume24hUsd,
       priceUsd,
       cexGap,
+      listings,
+      contractMatches: listings.filter((item) => item.matchKind === "contract").length,
+      symbolMatches: listings.filter((item) => item.matchKind === "symbol").length,
+      mismatchMatches: listings.filter((item) => item.matchKind === "mismatch").length,
       markets,
     });
   }
@@ -928,6 +1078,8 @@ export async function loadManifestSnapshot(options?: { refreshSol?: boolean }): 
       refreshing: Boolean(refreshInFlight) || Boolean(stale && !hadFreshTickers),
       warning: warnings.length ? warnings.join(" ") : null,
       source,
+      lastAttemptAt: lastRefreshAttemptAt != null ? new Date(lastRefreshAttemptAt).toISOString() : null,
+      lastError: lastRefreshError,
       solRate,
       stats: {
         rawMarkets: tickers.length,
@@ -977,26 +1129,65 @@ function parseOrderbookLevels(levels: unknown, side: "bid" | "ask"): Array<{ pri
   return parsed;
 }
 
-function levelsNotional(levels: unknown, side: "bid" | "ask", count: number): number {
-  let total = 0;
-  for (const level of parseOrderbookLevels(levels, side).slice(0, count)) {
-    total += level.price * level.volume;
-  }
-  return total;
-}
+type DepthQuote = { usd: number | null; symbol: string | null };
 
-async function fetchOneOrderbook(tickerId: string, quoteUsd: number | undefined): Promise<ManifestDepthItem> {
+/**
+ * Depth from the official /orderbook (levels are already human units: price = quote per
+ * base, volume = base tokens; verified against on-chain Manifest market accounts via the
+ * official SDK). Top 5 per side for the bar (same as the main table) plus a ±2% band.
+ * An empty side is 0, not "unknown"; USD is null only when the quote has no USD rate,
+ * and the native-quote notional is always returned so a small book never shows blank.
+ */
+async function fetchOneOrderbook(tickerId: string, quote: DepthQuote): Promise<ManifestDepthItem> {
   const { data } = await fetchJson<OrderbookResponse>(
     `${MANIFEST_STATS_BASE}/orderbook?ticker_id=${encodeURIComponent(tickerId)}&depth=${DEPTH_LEVELS}`,
-    { timeoutMs: DEPTH_TIMEOUT_MS, retries: 0 },
+    { timeoutMs: DEPTH_TIMEOUT_MS, retries: 1 },
   );
-  const bidQuote = levelsNotional(data?.bids, "bid", 5);
-  const askQuote = levelsNotional(data?.asks, "ask", 5);
-  const rate = quoteUsd ?? null;
+  if (!data || typeof data !== "object" || (!Array.isArray(data.bids) && !Array.isArray(data.asks))) {
+    throw new Error("Respons /orderbook Manifest tidak valid");
+  }
+  const bids = parseOrderbookLevels(data.bids, "bid");
+  const asks = parseOrderbookLevels(data.asks, "ask");
+  const sum = (levels: Array<{ price: number; volume: number }>) =>
+    levels.reduce((total, level) => total + level.price * level.volume, 0);
+  const bestBid = bids[0]?.price ?? null;
+  const bestAsk = asks[0]?.price ?? null;
+  // Top 5 per side, ignoring joke orders priced >50% away from that side's best level
+  // (e.g. an ask at 10,000,000 USDC would otherwise show as "$2M depth").
+  const bidRawQuote = sum(bids.slice(0, DEPTH_TOP_LEVELS));
+  const askRawQuote = sum(asks.slice(0, DEPTH_TOP_LEVELS));
+  const bidQuote = sum(
+    bids.slice(0, DEPTH_TOP_LEVELS).filter((level) => bestBid != null && level.price >= bestBid * (1 - DEPTH_OUTLIER_PCT / 100)),
+  );
+  const askQuote = sum(
+    asks.slice(0, DEPTH_TOP_LEVELS).filter((level) => bestAsk != null && level.price <= bestAsk * (1 + DEPTH_OUTLIER_PCT / 100)),
+  );
+  const mid = bestBid != null && bestAsk != null ? (bestBid + bestAsk) / 2 : bestBid ?? bestAsk;
+  let bidBandQuote: number | null = null;
+  let askBandQuote: number | null = null;
+  if (mid != null && mid > 0) {
+    const lo = mid * (1 - DEPTH_BAND_PCT / 100);
+    const hi = mid * (1 + DEPTH_BAND_PCT / 100);
+    bidBandQuote = sum(bids.filter((level) => level.price >= lo));
+    askBandQuote = sum(asks.filter((level) => level.price <= hi));
+  }
+  const rate = quote.usd ?? null;
   return {
     tickerId,
     bidUsd: rate != null ? bidQuote * rate : null,
     askUsd: rate != null ? askQuote * rate : null,
+    bidQuote,
+    askQuote,
+    bidRawQuote,
+    askRawQuote,
+    bidBandQuote,
+    askBandQuote,
+    bidLevels: bids.length,
+    askLevels: asks.length,
+    bestBid,
+    bestAsk,
+    quoteSymbol: quote.symbol,
+    quoteUsd: rate,
     ok: true,
   };
 }
@@ -1079,20 +1270,28 @@ export async function fetchManifestDepth(tickerIds: string[]): Promise<ManifestD
   if (needed.length === 0) return items;
 
   let rates = new Map<string, number>();
-  const quoteByMarket = new Map<string, string>();
+  const quoteByMarket = new Map<string, { mint: string; symbol: string }>();
   try {
-    const { tickers } = await getManifestTickers();
+    const [{ tickers }, meta] = await Promise.all([getManifestTickers(), getManifestMetadata()]);
     const solRate = await getSolUsdRate({ tickers });
     rates = buildUsdRates(tickers, solRate?.price);
-    for (const ticker of tickers) quoteByMarket.set(ticker.tickerId, ticker.quoteMint);
+    for (const ticker of tickers) {
+      quoteByMarket.set(ticker.tickerId, {
+        mint: ticker.quoteMint,
+        symbol: symbolForMint(ticker.quoteMint, meta.metadata, "quote", ticker.tickerId),
+      });
+    }
   } catch (error) {
     console.warn("[manifest] depth tanpa rate USD:", describeManifestError(error));
   }
 
   await runPool(needed, DEPTH_CONCURRENCY, async (tickerId) => {
     try {
-      const quoteMint = quoteByMarket.get(tickerId);
-      const result = await fetchOneOrderbook(tickerId, quoteMint ? rates.get(quoteMint) : undefined);
+      const quote = quoteByMarket.get(tickerId);
+      const result = await fetchOneOrderbook(tickerId, {
+        usd: quote ? rates.get(quote.mint) ?? null : null,
+        symbol: quote?.symbol ?? null,
+      });
       depthCache.set(tickerId, { value: result, at: nowMs(), ttl: DEPTH_TTL_MS });
       items.push(result);
     } catch {

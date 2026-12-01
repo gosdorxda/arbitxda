@@ -1,7 +1,7 @@
 "use client";
 
 import { createContext, useContext, type ReactNode } from "react";
-import { formatRelativeId, formatUsdCompact } from "@/lib/format";
+import { formatRelativeId, formatUsdPrecise } from "@/lib/format";
 
 export type DepthView = {
   status: "idle" | "loading" | "ok" | "error" | "stale";
@@ -108,17 +108,28 @@ export function DepthSkeleton() {
   );
 }
 
-export function DepthBar({ bidUsd, askUsd }: { bidUsd: number; askUsd: number }) {
+export function DepthBar({
+  bidUsd,
+  askUsd,
+  format = formatUsdPrecise,
+  title,
+}: {
+  bidUsd: number;
+  askUsd: number;
+  /** Formatter angka (default USD presisi: nilai kecil tidak dibulatkan ke $0). */
+  format?: (value: number) => string;
+  title?: string;
+}) {
   const bid = Number.isFinite(bidUsd) ? Math.max(0, bidUsd) : 0;
   const ask = Number.isFinite(askUsd) ? Math.max(0, askUsd) : 0;
   const total = bid + ask;
   const bidPct = total > 0 ? (bid / total) * 100 : 50;
   const askPct = total > 0 ? (ask / total) * 100 : 50;
   return (
-    <div className="depth-bar-cell" title={`Bid ${formatUsdCompact(bid)} · Ask ${formatUsdCompact(ask)} (top 5)`}>
+    <div className="depth-bar-cell" title={title ?? `Bid ${format(bid)} · Ask ${format(ask)} (top 5)`}>
       <div className="flex items-baseline justify-between gap-1 text-[10px] leading-none">
-        <span className="num up">{formatUsdCompact(bid)}</span>
-        <span className="num down">{formatUsdCompact(ask)}</span>
+        <span className="num up">{format(bid)}</span>
+        <span className="num down">{format(ask)}</span>
       </div>
       <div className="mt-0.5 flex h-1.5 overflow-hidden rounded-full bg-panel-2">
         <span className="depth-bar-bid h-full shrink-0" style={{ width: `${bidPct}%` }} />

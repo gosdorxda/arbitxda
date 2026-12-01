@@ -140,6 +140,23 @@ export function formatUsdCompact(value: number | null | undefined): string {
   return "$" + new Intl.NumberFormat("en-US", { notation: "compact", maximumFractionDigits: 2 }).format(value);
 }
 
+/** Like formatUsdCompact, but small values keep 2 significant digits instead of rounding to $0. */
+export function formatUsdPrecise(value: number | null | undefined): string {
+  return formatAmountPrecise(value, "$");
+}
+
+export function formatAmountPrecise(value: number | null | undefined, prefix = "", suffix = ""): string {
+  if (value == null || !Number.isFinite(value)) return "-";
+  if (value === 0) return `${prefix}0${suffix}`;
+  const abs = Math.abs(value);
+  let body: string;
+  if (abs >= 1000) body = new Intl.NumberFormat("en-US", { notation: "compact", maximumFractionDigits: 2 }).format(value);
+  else if (abs >= 1) body = new Intl.NumberFormat("en-US", { maximumFractionDigits: 2 }).format(value);
+  else if (abs >= 0.000001) body = new Intl.NumberFormat("en-US", { maximumSignificantDigits: 2 }).format(value);
+  else body = value.toExponential(1);
+  return `${prefix}${body}${suffix}`;
+}
+
 export function colorClass(value: number | null): string {
   const color = deviationColor(value);
   if (color === "green") return "spread-green";

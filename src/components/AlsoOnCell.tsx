@@ -1,6 +1,6 @@
 "use client";
 
-import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { memo, type ReactNode, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { FundingIcons } from "@/components/FundingIcons";
 import type { AlsoOnPeer } from "@/lib/also-on";
@@ -129,9 +129,19 @@ function changeClass(value: number | null): string {
 type AlsoOnCellProps = {
   count: number;
   peers: AlsoOnPeer[];
+  /** Judul popover (default "Ada di N exchange lain"). */
+  heading?: string;
+  /** Isi badge pengganti "N ex". */
+  badge?: ReactNode;
 };
 
-export const AlsoOnCell = memo(function AlsoOnCell({ count, peers }: AlsoOnCellProps) {
+const MATCH_TAG: Record<NonNullable<AlsoOnPeer["matchKind"]>, { label: string; title: string }> = {
+  contract: { label: "kontrak", title: "Kontrak Solana di exchange sama persis dengan mint ini" },
+  symbol: { label: "symbol", title: "Symbol sama, exchange tidak mencatat kontrak Solana — belum pasti token yang sama" },
+  mismatch: { label: "beda", title: "Symbol sama tapi kontrak Solana di exchange beda — kemungkinan besar token lain" },
+};
+
+export const AlsoOnCell = memo(function AlsoOnCell({ count, peers, heading, badge }: AlsoOnCellProps) {
   const btnRef = useRef<HTMLButtonElement>(null);
   const popRef = useRef<HTMLDivElement>(null);
   const colsRef = useRef<HTMLDivElement>(null);
@@ -239,7 +249,7 @@ export const AlsoOnCell = memo(function AlsoOnCell({ count, peers }: AlsoOnCellP
             onMouseLeave={scheduleHide}
           >
             <div className="also-on-pop-head">
-              <div className="also-on-pop-title">Ada di {count} exchange lain</div>
+              <div className="also-on-pop-title">{heading ?? `Ada di ${count} exchange lain`}</div>
               <div className="also-on-pop-cols" ref={colsRef}>
                 <button
                   type="button"
@@ -295,12 +305,20 @@ export const AlsoOnCell = memo(function AlsoOnCell({ count, peers }: AlsoOnCellP
                     const spotUrl = getSpotUrl(peer.exchange, peer.base, peer.quote, peer.rawSymbol, peer.contracts);
                     const pair = `${peer.base}/${peer.quote}`;
                     return (
-                      <tr key={peer.exchange}>
+                      <tr key={peer.exchange} className={peer.matchKind ? `also-on-match-${peer.matchKind}` : undefined}>
                         {visibleColumns.map((column) => {
                           if (column.id === "exchange") {
                             return (
                               <td key={column.id} className="also-on-pop-ex">
                                 <span className="also-on-pop-ex-name">{peer.exchangeName}</span>
+                                {peer.matchKind ? (
+                                  <span
+                                    className={`also-on-match-tag is-${peer.matchKind}`}
+                                    title={MATCH_TAG[peer.matchKind].title}
+                                  >
+                                    {MATCH_TAG[peer.matchKind].label}
+                                  </span>
+                                ) : null}
                                 {spotUrl ? (
                                   <a
                                     href={spotUrl}
@@ -402,7 +420,7 @@ export const AlsoOnCell = memo(function AlsoOnCell({ count, peers }: AlsoOnCellP
         type="button"
         className="also-on-badge"
         aria-expanded={open}
-        aria-label={`Ada di ${count} exchange lain`}
+        aria-label={heading ?? `Ada di ${count} exchange lain`}
         onMouseEnter={show}
         onMouseLeave={scheduleHide}
         onClick={(event) => {
@@ -419,8 +437,12 @@ export const AlsoOnCell = memo(function AlsoOnCell({ count, peers }: AlsoOnCellP
           }
         }}
       >
-        <span className="also-on-badge-count">{count}</span>
-        <span className="also-on-badge-unit">ex</span>
+        {badge ?? (
+          <>
+            <span className="also-on-badge-count">{count}</span>
+            <span className="also-on-badge-unit">ex</span>
+          </>
+        )}
       </button>
       {popover}
     </>

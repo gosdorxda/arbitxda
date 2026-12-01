@@ -55,6 +55,16 @@ function summaryKey(chain: string, contract: string, symbol: string): string {
   return `${chain}|${addr}|${symbol.trim().toUpperCase()}`;
 }
 
+
+function OrderBookGlyph() {
+  return (
+    <svg width="10" height="10" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true" style={{ display: "inline", verticalAlign: "-1px" }}>
+      <path d="M3 1.5A1.5 1.5 0 0 0 1.5 3v10A1.5 1.5 0 0 0 3 14.5h10.5V13H3a.5.5 0 0 1-.5-.5V3A.5.5 0 0 1 3 2.5h10.5V1.5H3z" />
+      <path d="M5 5h6v1.1H5V5zm0 2.45h6v1.1H5v-1.1zM5 9.9h4v1.1H5V9.9z" />
+    </svg>
+  );
+}
+
 type SummaryState = { kind: "loading" } | { kind: "ok"; summary: PoolSummary } | { kind: "error"; error: string };
 
 function DbTableSkeleton({ columns }: { columns: DbColVisibility }) {
@@ -288,7 +298,7 @@ export function PoolDbSummary({
         </div>
         )}
         <div className="pool-db-scroll">
-          <table className={hideChrome ? "dex-pop-table" : "tickers-table w-full border-separate border-spacing-0 text-left"}>
+          <table className={compact || hideChrome ? "dex-pop-table" : "tickers-table w-full border-separate border-spacing-0 text-left"}>
             <thead>
               <tr>
                 {shown.map((c) => (
@@ -368,16 +378,18 @@ export function PoolDbSummary({
                           );
                         case "orderbook":
                           return (
-                            <td key={c.id}>
+                            <td key={c.id} className="num">
                               <button
                                 type="button"
+                                className="pool-db-ob"
+                                title={`Orderbook ${r.exchangeName}`}
+                                aria-label={`Orderbook ${r.exchangeName}`}
                                 onClick={(e) => {
                                   e.stopPropagation();
                                   void openOrderBook(r.exchange, r.rawSymbol, r.exchangeName);
                                 }}
-                                className="btn-ghost !px-2 !py-0.5 !text-[11px]"
                               >
-                                Orderbook
+                                <OrderBookGlyph />
                               </button>
                             </td>
                           );

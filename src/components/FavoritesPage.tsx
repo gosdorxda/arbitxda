@@ -516,6 +516,8 @@ export function FavoritesPage() {
   const visibleFavorites = useMemo(
     () =>
       favorites.filter((item) => {
+        // Favorit halaman Manifest (exchange "manifest", raw_symbol = mint) tampil di /manifest saja.
+        if (item.exchange === "manifest") return false;
         if (isDisabled(item.exchange)) return false;
         const ticker = tickers.find(
           (row) => row.exchange === item.exchange && row.raw_symbol === item.raw_symbol,

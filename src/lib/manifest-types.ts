@@ -1,9 +1,10 @@
 /** Shared types for the Manifest Trade page (safe to import from client components). */
+import type { AlsoOnPeer } from "@/lib/also-on";
 
 export const MANIFEST_TRADE_URL = "https://app.manifest.trade/market";
 export const MANIFEST_STATS_BASE = "https://mfx-stats-mainnet.fly.dev";
 export const MANIFEST_DUST_USD = 100;
-export const MANIFEST_PAGE_SIZE = 50;
+export const MANIFEST_PAGE_SIZE = 35;
 
 /** Quotes that are already ~1 USD, so last/bid/ask need no SOL-style conversion. */
 export const USD_LIKE_QUOTES = new Set([
@@ -44,9 +45,20 @@ export type ManifestCexGap = {
   cexPriceUsd: number;
   manifestPriceUsd: number;
   gapPct: number;
-  /** Harga CEX dipasangkan hanya lewat symbol, bukan mint/kontrak. */
-  symbolMatchOnly: true;
+  /** True kalau harga CEX dipasangkan lewat symbol saja (bukan mint/kontrak yang sama). */
+  symbolMatchOnly: boolean;
+  matchKind: ManifestMatchKind;
 };
+
+/**
+ * Cara listing CEX dicocokkan dengan base mint Manifest:
+ * - contract: exchange mencatat kontrak Solana yang sama persis dengan mint.
+ * - symbol: symbol sama, exchange tidak mencatat kontrak Solana (belum pasti token yang sama).
+ * - mismatch: symbol sama, tapi kontrak Solana di exchange beda (hampir pasti token lain).
+ */
+export type ManifestMatchKind = "contract" | "symbol" | "mismatch";
+
+export type ManifestListing = AlsoOnPeer & { matchKind: ManifestMatchKind };
 
 export type ManifestMarket = {
   tickerId: string;
@@ -75,6 +87,11 @@ export type ManifestTokenGroup = {
   volume24hUsd: number;
   priceUsd: number | null;
   cexGap: ManifestCexGap | null;
+  /** Listing di DB scanner (1 per exchange), kontrak dulu lalu symbol. */
+  listings: ManifestListing[];
+  contractMatches: number;
+  symbolMatches: number;
+  mismatchMatches: number;
   markets: ManifestMarket[];
 };
 
@@ -87,6 +104,10 @@ export type ManifestSnapshotOk = {
   refreshing: boolean;
   warning: string | null;
   source: string;
+  /** Percobaan refresh terakhir ke API Manifest (berhasil atau gagal). */
+  lastAttemptAt: string | null;
+  /** Error refresh terakhir, null kalau refresh terakhir berhasil. */
+  lastError: string | null;
   solRate: ManifestSolRate | null;
   stats: {
     rawMarkets: number;
@@ -110,8 +131,25 @@ export type ManifestSnapshot = ManifestSnapshotOk | ManifestSnapshotErr;
 
 export type ManifestDepthItem = {
   tickerId: string;
+  /** Notional 5 level teratas per sisi (tanpa order >50% dari best), USD; null kalau kurs quote tidak diketahui. */
   bidUsd: number | null;
   askUsd: number | null;
+  /** Notional yang sama dalam token quote asli (selalu ada kalau orderbook terbaca). */
+  bidQuote?: number | null;
+  askQuote?: number | null;
+  /** Top 5 mentah tanpa buang order harga ekstrem (quote asli). */
+  bidRawQuote?: number | null;
+  askRawQuote?: number | null;
+  /** Notional dalam ±2% dari mid (quote asli). */
+  bidBandQuote?: number | null;
+  askBandQuote?: number | null;
+  bidLevels?: number;
+  askLevels?: number;
+  /** Best bid/ask live dari /orderbook (lebih baru dari /tickers). */
+  bestBid?: number | null;
+  bestAsk?: number | null;
+  quoteSymbol?: string | null;
+  quoteUsd?: number | null;
   ok: boolean;
 };
 

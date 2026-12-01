@@ -17,6 +17,8 @@ export type AlsoOnPeer = {
   chainstatusRaw: string | null;
   contracts: TickerRow["contracts"];
   gapPct: number | null;
+  /** Halaman Manifest: cara listing dicocokkan (kontrak sama / symbol saja / kontrak beda). */
+  matchKind?: "contract" | "symbol" | "mismatch";
 };
 
 export type AlsoOnIndex = Map<string, AlsoOnPeer[]>;

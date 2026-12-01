@@ -5,14 +5,20 @@
  * Uniswap V4: probe PoolKey standar (tanpa hook) on-chain via StateView (poolId = keccak256(PoolKey)), quote via V4Quoter.
  * Curve: MetaRegistry on-chain (find_pools_for_coins / get_coin_indices / get_balances), quote pool.get_dy.
  * THENA classic (Solidly): PairFactory.getPair(a,b,stable) + pair.getAmountOut. Algebra (THENA Fusion/V3, QuickSwap V3): factory.poolByPair.
- * CoW: quote resmi api.cow.fi. Tidak memakai DexScreener.
+ * Discovery tambahan: event pabrik resmi (V2 PairCreated, V3 PoolCreated, Solidly PairCreated,
+ * Uniswap V4 Initialize) via eth_getLogs, di-cache di data/dex-event-cache, dengan batas waktu.
+ * Counter non-whitelist dihargai hop ke WETH/stable; kalau gagal, status 'tanpa harga USD'.
+ * CoW: quote resmi api.cow.fi. Tidak memakai DexScreener / GeckoTerminal.
  */
 import { keccak256 } from "ethers";
 import { sleep } from "./rate-limit";
 import { detectSolanaPools, simulateSolanaPools, SOL_RPC_ENV } from "./dex-pools-solana";
-import { DEX_SIM_COW_KEY, dexPoolKey, poolDepthScore, summarizeMid } from "./dex-pools-types";
+import { DEX_SIM_COW_KEY, dexPoolKey, poolDepthScore, summarizeMid, type DexPoolTrace, type DexSourceTiming } from "./dex-pools-types";
 import { getSwapDex, parseUnitsStr, SWAP_CHAINS, SWAP_SELECTORS, type SwapChainKey, type SwapGasRequest, type SwapQuote, type SwapQuoteRequest } from "./dex-swap-types";
 import { tokenAmountToRaw, type DexCowInfo, type DexId, type DexPoolInfo, type DexPoolsResult, type DexSimAmountUnit, type DexSimResult, type DexSimRow, type DexSimSide } from "./dex-pools-types";
+import { BSC_STABLES, ETH_STABLES, mergeBases, POLYGON_STABLES } from "./dex-stable-tokens";
+import { discoverEvmPools, UNI_V4_POOL_MANAGER, type FactoryWatch } from "./dex-pools-evm-discover";
+import { hasRpcEnv, isRetryableRpcError, rpcCall, rpcPostJson, firstRpcUrl } from "./rpc-endpoints";
 
 // ---------- konfigurasi per chain ----------
 
@@ -118,12 +124,15 @@ const CHAINS: Record<string, ChainConfig> = {
     balancerChain: "MAINNET",
     cowNetwork: "mainnet",
     weth: MAINNET_WETH,
-    bases: [
-      MAINNET_WETH,
-      { symbol: "USDC", address: "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48", decimals: 6, stable: true },
-      { symbol: "USDT", address: "0xdAC17F958D2ee523a2206206994597C13D831ec7", decimals: 6, stable: true },
-      { symbol: "DAI", address: "0x6B175474E89094C44Da98b954EedeAC495271d0F", decimals: 18, stable: true },
-    ],
+    bases: mergeBases(
+      [
+        MAINNET_WETH,
+        { symbol: "USDC", address: "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48", decimals: 6, stable: true },
+        { symbol: "USDT", address: "0xdAC17F958D2ee523a2206206994597C13D831ec7", decimals: 6, stable: true },
+        { symbol: "DAI", address: "0x6B175474E89094C44Da98b954EedeAC495271d0F", decimals: 18, stable: true },
+      ],
+      ETH_STABLES,
+    ),
   },
   BEP20: {
     key: "BEP20",
@@ -181,12 +190,15 @@ const CHAINS: Record<string, ChainConfig> = {
     balancerChain: null,
     cowNetwork: null,
     weth: BSC_WBNB,
-    bases: [
-      BSC_WBNB,
-      { symbol: "USDT", address: "0x55d398326f99059fF775485246999027B3197955", decimals: 18, stable: true },
-      { symbol: "USDC", address: "0x8AC76a51cc950d9822D68b83fE1Ad97B32Cd580d", decimals: 18, stable: true },
-      { symbol: "BUSD", address: "0xe9e7CEA3DedcA5984780Bafc599bD69ADd087D56", decimals: 18, stable: true },
-    ],
+    bases: mergeBases(
+      [
+        BSC_WBNB,
+        { symbol: "USDT", address: "0x55d398326f99059fF775485246999027B3197955", decimals: 18, stable: true },
+        { symbol: "USDC", address: "0x8AC76a51cc950d9822D68b83fE1Ad97B32Cd580d", decimals: 18, stable: true },
+        { symbol: "BUSD", address: "0xe9e7CEA3DedcA5984780Bafc599bD69ADd087D56", decimals: 18, stable: true },
+      ],
+      BSC_STABLES,
+    ),
   },
   POLYGON: {
     key: "POLYGON",
@@ -209,12 +221,15 @@ const CHAINS: Record<string, ChainConfig> = {
     balancerChain: null,
     cowNetwork: null,
     weth: POLYGON_WPOL,
-    bases: [
-      POLYGON_WPOL,
-      { symbol: "USDC", address: "0x3c499c542cEF5E3811e1192ce70d8cC03d5c3359", decimals: 6, stable: true },
-      { symbol: "USDC.e", address: "0x2791Bca1f2de4661ED88A30C99A7a9449Aa84174", decimals: 6, stable: true },
-      { symbol: "USDT", address: "0xc2132D05D31c914a87C6611C10748AEb04B58e8F", decimals: 6, stable: true },
-    ],
+    bases: mergeBases(
+      [
+        POLYGON_WPOL,
+        { symbol: "USDC", address: "0x3c499c542cEF5E3811e1192ce70d8cC03d5c3359", decimals: 6, stable: true },
+        { symbol: "USDC.e", address: "0x2791Bca1f2de4661ED88A30C99A7a9449Aa84174", decimals: 6, stable: true },
+        { symbol: "USDT", address: "0xc2132D05D31c914a87C6611C10748AEb04B58e8F", decimals: 6, stable: true },
+      ],
+      POLYGON_STABLES,
+    ),
   },
 };
 
@@ -227,8 +242,7 @@ export function getDexChainConfig(chainKey: string): ChainConfig | null {
 export function getRpcUrl(chainKey: string): string | null {
   const cfg = getDexChainConfig(chainKey);
   if (!cfg) return null;
-  const value = process.env[cfg.rpcEnv]?.trim();
-  return value ? value : null;
+  return firstRpcUrl(cfg.rpcEnv);
 }
 
 /** Chain yang punya detektor: EVM (CHAINS) + Solana. */
@@ -239,7 +253,8 @@ export function isDexChainSupported(chainKey: string): boolean {
 /** Solana jalan lewat API resmi Raydium/Orca; SOL_RPC_URL opsional (validasi desimal). EVM wajib RPC. */
 export function isDexRpcReady(chainKey: string): boolean {
   if (chainKey === "SOL") return true;
-  return Boolean(getRpcUrl(chainKey));
+  const cfg = getDexChainConfig(chainKey);
+  return Boolean(cfg && hasRpcEnv(cfg.rpcEnv));
 }
 
 export function getRpcEnvName(chainKey: string): string | null {
@@ -534,40 +549,28 @@ async function postJson(url: string, body: unknown, timeoutMs = 15_000): Promise
 
 let rpcId = 1;
 
-async function ethCall(rpcUrl: string, to: string, data: string): Promise<string> {
-  for (let attempt = 0; attempt <= RETRIES; attempt += 1) {
-    const json = (await postJson(rpcUrl, {
-      jsonrpc: "2.0",
-      id: rpcId++,
-      method: "eth_call",
-      params: [{ to, data }, "latest"],
-    })) as { result?: string; error?: { code?: number; message?: string } };
-    if (json?.error) {
-      const message = json.error.message ?? "RPC error";
-      // beberapa provider melempar rate limit via JSON-RPC error
-      if ((json.error.code === 429 || /rate|limit|too many/i.test(message)) && attempt < RETRIES) {
-        await sleep(800 * 2 ** attempt);
-        continue;
-      }
-      throw new Error(`RPC: ${message.slice(0, 160)}`);
-    }
-    if (typeof json?.result !== "string") throw new Error("RPC: respons tanpa result");
-    return json.result;
-  }
-  throw new Error("RPC: rate limit");
+async function ethCall(rpcEnv: string, to: string, data: string): Promise<string> {
+  const json = (await rpcPostJson({
+    envName: rpcEnv,
+    priority: "high",
+    timeoutMs: 15_000,
+    body: { jsonrpc: "2.0", id: rpcId++, method: "eth_call", params: [{ to, data }, "latest"] },
+  })) as { result?: string };
+  if (typeof json?.result !== "string") throw new Error("RPC: respons tanpa result");
+  return json.result;
 }
 
-async function multicall(rpcUrl: string, cfg: ChainConfig, calls: Call[]): Promise<CallResult[]> {
+async function multicall(rpcEnv: string, cfg: ChainConfig, calls: Call[]): Promise<CallResult[]> {
   if (calls.length === 0) return [];
-  const CHUNK = 60;
-  const PARALLEL = 3;
+  const CHUNK = 40;
+  const PARALLEL = 1;
   const chunks: Call[][] = [];
   for (let i = 0; i < calls.length; i += CHUNK) chunks.push(calls.slice(i, i + CHUNK));
   const results: CallResult[][] = new Array(chunks.length);
   for (let i = 0; i < chunks.length; i += PARALLEL) {
     await Promise.all(
       chunks.slice(i, i + PARALLEL).map(async (chunk, k) => {
-        const raw = await ethCall(rpcUrl, cfg.multicall3, encodeAggregate3(chunk));
+        const raw = await ethCall(rpcEnv, cfg.multicall3, encodeAggregate3(chunk));
         const decoded = decodeAggregate3(raw);
         results[i + k] = chunk.map((_, j) => decoded[j] ?? { success: false, data: "" });
       }),
@@ -735,20 +738,185 @@ function clDepthUsdFloat(l: number, sp: number, tokenIs0: boolean, dt: number, d
   return Number.isFinite(v) && v > 0 ? v : null;
 }
 
+
+function factoryWatches(cfg: ChainConfig): FactoryWatch[] {
+  const out: FactoryWatch[] = [];
+  for (const d of cfg.v2) out.push({ dex: d.id, kind: "v2", address: d.factory });
+  for (const d of cfg.v3) out.push({ dex: d.id, kind: "v3", address: d.factory });
+  for (const d of cfg.solidly) out.push({ dex: d.id, kind: "solidly", address: d.factory });
+  const pm = UNI_V4_POOL_MANAGER[cfg.key];
+  if (pm && cfg.v4.some((v) => v.kind === "uni")) out.push({ dex: "univ4", kind: "v4", address: pm });
+  return out;
+}
+
+/** Harga USD token non-whitelist lewat pool resmi vs WETH/stable (getPair/getPool + reserves/slot0). */
+async function hopQuoteUsd(
+  rpcUrl: string,
+  cfg: ChainConfig,
+  tokens: string[],
+  ethUsd: number | null,
+): Promise<Map<string, { usd: number; symbol: string; decimals: number }>> {
+  const out = new Map<string, { usd: number; symbol: string; decimals: number }>();
+  if (tokens.length === 0) return out;
+  const hopBases: BaseToken[] = [cfg.weth, ...cfg.bases.filter((b) => b.stable).slice(0, 2)];
+  const r1: Call[] = [];
+  const keys: string[] = [];
+  const push = (key: string, call: Call) => {
+    keys.push(key);
+    r1.push(call);
+  };
+  for (const addr of tokens) {
+    push(`dec:${addr}`, { target: addr, data: enc.noArgs(SEL.decimals) });
+    push(`sym:${addr}`, { target: addr, data: enc.noArgs(SEL.symbol) });
+    for (const hb of hopBases) {
+      for (const d of cfg.v2.slice(0, 1)) push(`v2:${addr}:${hb.symbol}`, { target: d.factory, data: enc.getPair(addr, hb.address) });
+      for (const d of cfg.v3.slice(0, 1)) {
+        for (const fee of [500, 3000]) {
+          push(`v3:${addr}:${hb.symbol}:${fee}`, { target: d.factory, data: enc.getPool(addr, hb.address, fee) });
+        }
+      }
+    }
+  }
+  const res1 = await multicall(rpcUrl, cfg, r1);
+  const get = (key: string) => {
+    const i = keys.indexOf(key);
+    return i < 0 ? null : res1[i] ?? null;
+  };
+  type HopPool = { token: string; hb: BaseToken; kind: "v2" | "v3"; pool: string; fee?: number; dec: number; symbol: string };
+  const hops: HopPool[] = [];
+  const meta = new Map<string, { dec: number; symbol: string }>();
+  for (const addr of tokens) {
+    const decRes = get(`dec:${addr}`);
+    const dec = decRes?.success && decRes.data.length >= 64 ? Number(readUint(decRes.data, 0)) : 18;
+    const symRes = get(`sym:${addr}`);
+    const symbol = (symRes?.success ? decodeString(symRes.data) : null) || addr.slice(0, 6);
+    meta.set(addr, { dec, symbol });
+    for (const hb of hopBases) {
+      const v2 = get(`v2:${addr}:${hb.symbol}`);
+      if (v2?.success) {
+        const pool = readAddr(v2.data, 0);
+        if (pool.toLowerCase() !== ZERO_ADDRESS) hops.push({ token: addr, hb, kind: "v2", pool, dec, symbol });
+      }
+      for (const fee of [500, 3000]) {
+        const v3 = get(`v3:${addr}:${hb.symbol}:${fee}`);
+        if (!v3?.success) continue;
+        const pool = readAddr(v3.data, 0);
+        if (pool.toLowerCase() !== ZERO_ADDRESS) hops.push({ token: addr, hb, kind: "v3", pool, fee, dec, symbol });
+      }
+    }
+  }
+  if (hops.length === 0) return out;
+  const r2: Call[] = [];
+  const r2k: string[] = [];
+  const p2 = (key: string, call: Call) => {
+    r2k.push(key);
+    r2.push(call);
+  };
+  hops.forEach((h, i) => {
+    if (h.kind === "v2") p2(`r:${i}`, { target: h.pool, data: enc.noArgs(SEL.getReserves) });
+    else {
+      p2(`s:${i}`, { target: h.pool, data: enc.noArgs(SEL.slot0) });
+      p2(`b0:${i}`, { target: h.token, data: enc.balanceOf(h.pool) });
+      p2(`b1:${i}`, { target: h.hb.address, data: enc.balanceOf(h.pool) });
+    }
+  });
+  const res2 = await multicall(rpcUrl, cfg, r2);
+  const g2 = (key: string) => {
+    const i = r2k.indexOf(key);
+    return i < 0 ? null : res2[i] ?? null;
+  };
+  const hbUsd = (hb: BaseToken): number | null => (hb.stable ? 1 : ethUsd);
+  const best = new Map<string, { usd: number; liq: number; symbol: string; decimals: number }>();
+  hops.forEach((h, i) => {
+    const bu = hbUsd(h.hb);
+    if (bu == null) return;
+    const tokenIs0 = isLower(h.token, h.hb.address);
+    let mid: number | null = null;
+    let liq = 0;
+    if (h.kind === "v2") {
+      const r = g2(`r:${i}`);
+      if (!r?.success) return;
+      const r0 = readUint(r.data, 0);
+      const r1v = readUint(r.data, 1);
+      const rt = tokenIs0 ? r0 : r1v;
+      const rb = tokenIs0 ? r1v : r0;
+      if (rt === BigInt(0) || rb === BigInt(0)) return;
+      mid = (toHuman(rb, h.hb.decimals) / toHuman(rt, h.dec)) * bu;
+      liq = toHuman(rb, h.hb.decimals) * bu * 2;
+    } else {
+      const s = g2(`s:${i}`);
+      if (!s?.success) return;
+      const sqrt = readUint(s.data, 0);
+      const priceInHb = v3PriceInBase(sqrt, tokenIs0, h.dec, h.hb.decimals);
+      if (priceInHb == null) return;
+      mid = priceInHb * bu;
+      const b1 = g2(`b1:${i}`);
+      if (b1?.success) liq = toHuman(readUint(b1.data, 0), h.hb.decimals) * bu;
+    }
+    if (mid == null || !(mid > 0)) return;
+    const prev = best.get(h.token);
+    if (!prev || liq > prev.liq) best.set(h.token, { usd: mid, liq, symbol: h.symbol, decimals: h.dec });
+  });
+  for (const [addr, v] of best) out.set(addr.toLowerCase(), { usd: v.usd, symbol: v.symbol, decimals: v.decimals });
+  // Keep symbol/decimals even without usd (for display).
+  for (const [addr, m] of meta) {
+    if (!out.has(addr.toLowerCase())) {
+      // still useful for labels; usd stays missing
+      void m;
+    }
+  }
+  // expose meta via a side map? return only priced. Caller already may have 18/???. We'll also return unpriced meta.
+  const metaOut = out as Map<string, { usd: number; symbol: string; decimals: number }> & { meta?: Map<string, { dec: number; symbol: string }> };
+  metaOut.meta = meta;
+  return metaOut;
+}
+
 export type DetectOptions = {
   sizeUsd: number;
   hintUsd?: number | null;
+  /** true = tunggu hop + PumpSwap/getLogs (modal). false = jalur cepat untuk sel. */
+  detail?: boolean;
+  timings?: DexSourceTiming[];
 };
+
+export function shortDexToken(contract: string, symbol?: string | null): string {
+  const s = (symbol ?? "").trim();
+  if (s) return s;
+  const a = contract.trim();
+  return a.length > 10 ? `${a.slice(0, 4)}…${a.slice(-4)}` : a;
+}
+
+export function formatDexTrace(trace: DexPoolTrace): string {
+  const src = trace.sources
+    .map((s) => {
+      if (s.error && (s.pools == null || s.pools === 0)) {
+        return `${s.source}=${s.error}${s.ms ? ` ${s.ms}ms` : ""}`;
+      }
+      const count = s.pools != null ? `${s.pools}/` : "";
+      const cache = s.cached ? " cache" : "";
+      const err = s.error ? ` ${s.error}` : "";
+      return `${s.source} ${count}${s.ms}ms${cache}${err}`;
+    })
+    .join(" · ");
+  const fatal = trace.errors.filter((e) => !/^discover=/.test(e));
+  const err = fatal.length && trace.poolCount === 0 ? ` err=${fatal.join("; ").slice(0, 180)}` : "";
+  const flags = `${trace.cached ? "hit" : "miss"}${trace.partial ? " partial" : ""}${trace.detail ? " detail" : ""}`;
+  return `[dex-pools] ${trace.chain} ${trace.token} ${flags} ${trace.totalMs}ms pools=${trace.poolCount}${
+    trace.pricedCount != null ? ` priced=${trace.pricedCount}` : ""
+  }${src ? ` ${src}` : ""}${err}`;
+}
 
 export async function detectDexPools(chainKey: string, contractRaw: string, opts: DetectOptions): Promise<DexPoolsResult> {
   const cfg = getDexChainConfig(chainKey);
   if (!cfg) throw new Error(`Chain ${chainKey} belum didukung`);
-  const rpcUrl = getRpcUrl(chainKey);
-  if (!rpcUrl) throw new Error(`${cfg.rpcEnv} belum diisi di .env`);
+  if (!hasRpcEnv(cfg.rpcEnv)) throw new Error(`${cfg.rpcEnv} belum diisi di .env`);
+  const rpcUrl = cfg.rpcEnv;
   const contract = contractRaw.trim();
   const tokenLc = contract.toLowerCase();
   const warnings: string[] = [];
   const bases = cfg.bases.filter((b) => b.address.toLowerCase() !== tokenLc);
+  const hopUsd = new Map<string, number>();
+  const hopMeta = new Map<string, { symbol: string; decimals: number }>();
 
   // Balancer discovery paralel dengan ronde 1 (API off-chain, cuma discovery).
   const balancerPromise = balancerPools(cfg, contract).catch((error) => {
@@ -811,7 +979,38 @@ export async function detectDexPools(chainKey: string, contractRaw: string, opts
       }
     }
   }
-  const res1 = await multicall(rpcUrl, cfg, r1);
+  let res1: CallResult[];
+  try {
+    const mcT0 = Date.now();
+    res1 = await multicall(rpcUrl, cfg, r1);
+    opts.timings?.push({ source: "multicall", ms: Date.now() - mcT0 });
+  } catch (error) {
+    const raw = error instanceof Error ? error.message : String(error);
+    const tag = isRetryableRpcError(error) && /429/.test(raw) ? "429" : raw.slice(0, 120);
+    opts.timings?.push({ source: "multicall", ms: 0, error: tag });
+    warnings.push(`multicall=${tag}`);
+    return {
+      chain: chainKey,
+      chainName: cfg.name,
+      contract,
+      symbol: null,
+      decimals: null,
+      sizeUsd: opts.sizeUsd,
+      refUsd: null,
+      refSource: null,
+      pools: [],
+      cow: null,
+      bestDex: null,
+      bestPool: null,
+      bestExecUsd: null,
+      gapPct: null,
+      vsCowPct: null,
+      dexes: [],
+      fetchedAt: Date.now(),
+      warnings,
+      partial: true,
+    };
+  }
   const get1 = (key: string): CallResult | null => (idx[key] == null ? null : res1[idx[key]] ?? null);
 
   const decRes = get1("decimals");
@@ -839,6 +1038,20 @@ export async function detectDexPools(chainKey: string, contractRaw: string, opts
       warnings: ["Bukan kontrak ERC-20 di chain ini (decimals() gagal)"],
     };
   }
+  // Discovery getLogs: latar belakang, prioritas rendah, tidak boleh menggagalkan hasil getPair/getPool.
+  const discoverPromise = discoverEvmPools({
+    chain: chainKey,
+    envName: cfg.rpcEnv,
+    token: contract,
+    factories: factoryWatches(cfg),
+    known: new Set(),
+    waitMs: 0,
+  }).catch((error) => {
+    const msg = error instanceof Error ? error.message : String(error);
+    warnings.push(`discover=${/429/.test(msg) ? "429 skipped" : msg.slice(0, 120)}`);
+    return null;
+  });
+
   const symRes = get1("symbol");
   const symbol = symRes?.success ? decodeString(symRes.data) : null;
 
@@ -850,8 +1063,11 @@ export async function detectDexPools(chainKey: string, contractRaw: string, opts
     ethUsd = v3PriceInBase(sqrt, !cfg.nativeUsdPool.usdIsToken0, cfg.weth.decimals, cfg.nativeUsdPool.usdDecimals);
   }
   if (!ethUsd) warnings.push(`Harga ${cfg.weth.symbol} tidak terbaca; pool ${cfg.weth.symbol} dihitung tanpa USD`);
-  const baseUsd = (b: BaseToken): number | null =>
-    b.stable ? 1 : b.address.toLowerCase() === cfg.weth.address.toLowerCase() || isNativeAddr(b.address) ? ethUsd : null;
+  const baseUsd = (b: BaseToken): number | null => {
+    if (b.stable) return 1;
+    if (b.address.toLowerCase() === cfg.weth.address.toLowerCase() || isNativeAddr(b.address)) return ethUsd;
+    return hopUsd.get(b.address.toLowerCase()) ?? null;
+  };
 
   const candidates: Candidate[] = [];
   for (const b of bases) {
@@ -1001,6 +1217,177 @@ export async function detectDexPools(chainKey: string, contractRaw: string, opts
     if (!base) continue;
     balCands.push({ api: p, base });
     if (balCands.length >= 3) break;
+  }
+
+  // ---- Discovery event pabrik (cache) + hop harga USD untuk counter non-whitelist ----
+  const knownPool = new Set(candidates.map((c) => c.info.pool.toLowerCase()));
+  const discT0 = Date.now();
+  const disc = await discoverPromise;
+  const discErr = disc?.warning
+    ? /429/.test(disc.warning)
+      ? "429 skipped"
+      : /paused/.test(disc.warning)
+        ? disc.warning.replace(/^discover=/, "")
+        : /pending/.test(disc.warning)
+          ? "pending"
+          : disc.warning.slice(0, 80)
+    : undefined;
+  opts.timings?.push({
+    source: "discover",
+    ms: Date.now() - discT0,
+    pools: disc?.pools.length ?? 0,
+    error: discErr && (disc?.pools.length ?? 0) === 0 ? discErr : disc?.warning && discErr !== "pending" && disc?.partial ? discErr : undefined,
+    cached: Boolean(disc?.warning?.includes("cache")),
+  });
+  if (disc?.warning && !warnings.includes(disc.warning)) warnings.push(disc.warning);
+  const pendingV4: Array<{ poolId: string; other: BaseToken; fee: number; tickSpacing: number; hooks: string; dex: DexId }> = [];
+  const unknownOthers: string[] = [];
+  const seenOther = new Set<string>();
+  let added = 0;
+  for (const p of disc?.pools ?? []) {
+    if (knownPool.has(p.pool.toLowerCase()) || p.other.toLowerCase() === tokenLc) continue;
+    if (added >= 30) break;
+    const otherLc = p.other.toLowerCase();
+    const knownBase =
+      bases.find((b) => b.address.toLowerCase() === otherLc) ??
+      (otherLc === cfg.weth.address.toLowerCase() ? cfg.weth : null);
+    const base: BaseToken = knownBase ?? {
+      symbol: hopMeta.get(otherLc)?.symbol ?? `${p.other.slice(0, 6)}…`,
+      address: p.other,
+      decimals: hopMeta.get(otherLc)?.decimals ?? 18,
+      stable: false,
+    };
+    if (!knownBase && !seenOther.has(otherLc)) {
+      seenOther.add(otherLc);
+      unknownOthers.push(p.other);
+    }
+    if (p.kind === "v4") {
+      pendingV4.push({
+        poolId: p.pool,
+        other: base,
+        fee: p.fee ?? 0,
+        tickSpacing: p.tickSpacing ?? 0,
+        hooks: p.hooks ?? ZERO_ADDRESS,
+        dex: p.dex,
+      });
+      added += 1;
+      continue;
+    }
+    const pair = `${symbol ?? "TOKEN"}/${base.symbol}`;
+    if (p.kind === "v2") {
+      const dex = cfg.v2.find((d) => d.id === p.dex);
+      if (!dex) continue;
+      candidates.push({
+        base,
+        kind: "v2",
+        router: dex.router,
+        info: emptyPoolInfo(p.dex, p.pool, pair, base, dex.feePct),
+      });
+    } else if (p.kind === "v3") {
+      const dex = cfg.v3.find((d) => d.id === p.dex);
+      if (!dex || p.fee == null) continue;
+      const info = emptyPoolInfo(p.dex, p.pool, pair, base, p.fee / 10_000);
+      candidates.push({ base, fee: p.fee, kind: "v3", router: dex.quoter, info });
+    } else if (p.kind === "solidly") {
+      const info = emptyPoolInfo(p.dex, p.pool, pair, base, null);
+      info.stable = Boolean(p.stable);
+      info.note = p.stable ? "stable" : "volatile";
+      candidates.push({ base, kind: "solidly", info });
+    } else {
+      continue;
+    }
+    knownPool.add(p.pool.toLowerCase());
+    added += 1;
+  }
+
+  if (unknownOthers.length && opts.detail === true) {
+    try {
+      const hopT0 = Date.now();
+      const priced = await hopQuoteUsd(rpcUrl, cfg, unknownOthers.slice(0, 20), ethUsd);
+      opts.timings?.push({ source: "hops", ms: Date.now() - hopT0, pools: priced.size });
+      const meta = (priced as Map<string, { usd: number; symbol: string; decimals: number }> & { meta?: Map<string, { dec: number; symbol: string }> }).meta;
+      for (const [addr, v] of priced) hopUsd.set(addr, v.usd);
+      if (meta) {
+        for (const [addr, m] of meta) hopMeta.set(addr.toLowerCase(), { symbol: m.symbol, decimals: m.dec });
+      }
+      for (const v of priced.values()) {
+        // already set
+        void v;
+      }
+      for (const c of candidates) {
+        const meta2 = hopMeta.get(c.base.address.toLowerCase());
+        const usd = hopUsd.get(c.base.address.toLowerCase());
+        if (meta2 && !c.base.stable && c.base.address.toLowerCase() !== cfg.weth.address.toLowerCase()) {
+          c.base = { ...c.base, symbol: meta2.symbol, decimals: meta2.decimals };
+          c.info.quoteSymbol = meta2.symbol;
+          c.info.pair = `${symbol ?? "TOKEN"}/${meta2.symbol}`;
+        }
+        if (usd != null && !c.info.note?.includes("hop")) {
+          // mid dihitung di ronde 2 setelah reserves
+        }
+      }
+      for (const v of pendingV4) {
+        const meta2 = hopMeta.get(v.other.address.toLowerCase());
+        if (meta2) v.other = { ...v.other, symbol: meta2.symbol, decimals: meta2.decimals };
+      }
+    } catch (e) {
+      warnings.push(`Hop harga USD: ${e instanceof Error ? e.message : e}`);
+    }
+  }
+
+  // V4 discovered: baca StateView (PoolKey dari event Initialize).
+  if (pendingV4.length) {
+    const v4cfg = cfg.v4.find((v) => v.kind === "uni" && v.id === "univ4") ?? cfg.v4.find((v) => v.kind === "uni");
+    if (v4cfg) {
+      const rv: Call[] = [];
+      const tags: string[] = [];
+      for (const it of pendingV4) {
+        tags.push(it.poolId);
+        rv.push({ target: v4cfg.stateView, data: enc.v4Slot0(it.poolId) });
+        rv.push({ target: v4cfg.stateView, data: enc.v4Liquidity(it.poolId) });
+      }
+      try {
+        const resV = await multicall(rpcUrl, cfg, rv);
+        pendingV4.forEach((it, i) => {
+          const s0 = resV[i * 2];
+          const lr = resV[i * 2 + 1];
+          if (!s0?.success || s0.data.length < 256) return;
+          const sqrt = readUint(s0.data, 0);
+          if (sqrt === BigInt(0)) return;
+          const lpFee = Number(readUint(s0.data, 3));
+          const L = lr?.success ? readUint(lr.data, 0) : BigInt(0);
+          const tokenIs0 = isLower(contract, it.other.address);
+          const key: V4Key = {
+            currency0: tokenIs0 ? contract : it.other.address,
+            currency1: tokenIs0 ? it.other.address : contract,
+            fee: it.fee,
+            tickSpacing: it.tickSpacing,
+            hooks: it.hooks,
+          };
+          const info = emptyPoolInfo(it.dex, it.poolId, `${symbol ?? "TOKEN"}/${it.other.symbol}`, it.other, lpFee / 10_000);
+          info.poolId = it.poolId;
+          info.v4Key = key;
+          info.v3Liquidity = L.toString();
+          info.liqIsDepth = true;
+          const bu = baseUsd(it.other);
+          const priceInBase = v3PriceInBase(sqrt, tokenIs0, decimals, it.other.decimals);
+          if (L === BigInt(0)) {
+            info.untradeable = true;
+            info.note = "event · liquidity() = 0";
+          } else if (priceInBase != null && bu != null) {
+            info.midUsd = priceInBase * bu;
+            info.liquidityUsd = v4DepthUsd(L, sqrt, tokenIs0, decimals, it.other.decimals, info.midUsd, bu);
+            info.activeDepthUsd = info.liquidityUsd;
+            info.note = `event · kedalaman ±${V4_DEPTH_PCT * 100}% (L aktif)${bu !== 1 && !it.other.stable ? " · hop" : ""}`;
+          } else {
+            info.note = "event · tanpa harga USD";
+          }
+          candidates.push({ base: it.other, kind: "v4", router: v4cfg.quoter, v4L: L, info });
+        });
+      } catch (e) {
+        warnings.push(`V4 event StateView: ${e instanceof Error ? e.message : e}`);
+      }
+    }
   }
 
   // ---- Ronde 2: reserves / liquidity / slot0 / saldo / getPoolTokens ----
@@ -1167,6 +1554,16 @@ export async function detectDexPools(chainKey: string, contractRaw: string, opts
       // Likuiditas AKTIF (L di tick sekarang) untuk ±2%; balanceOf di atas = TVL termasuk posisi di luar range.
       const L = c.info.v3Liquidity ? BigInt(c.info.v3Liquidity) : BigInt(0);
       c.info.activeDepthUsd = L > BigInt(0) ? (v4DepthUsd(L, sqrt, tokenIs0, decimals, c.base.decimals, c.info.midUsd, bu) ?? 0) : 0;
+    }
+  }
+
+  for (const c of candidates) {
+    if (!c.info.untradeable && c.info.midUsd == null) {
+      const hop = hopUsd.has(c.base.address.toLowerCase());
+      const tag = hop ? "hop gagal" : "tanpa harga USD";
+      if (!c.info.note || !c.info.note.includes("tanpa harga USD")) {
+        c.info.note = c.info.note ? `${c.info.note} · ${tag}` : tag;
+      }
     }
   }
 
@@ -1369,6 +1766,7 @@ export async function detectDexPools(chainKey: string, contractRaw: string, opts
     dexes: order.filter((d) => dexSet.has(d)),
     fetchedAt: Date.now(),
     warnings,
+    partial: Boolean(disc?.partial) || (opts.detail !== true && unknownOthers.length > 0),
   };
 }
 
@@ -1392,8 +1790,8 @@ export async function simulateDexPools(
   const chainKey = result.chain;
   const cfg = getDexChainConfig(chainKey);
   if (!cfg) throw new Error(`Chain ${chainKey} belum didukung`);
-  const rpcUrl = getRpcUrl(chainKey);
-  if (!rpcUrl) throw new Error(`${cfg.rpcEnv} belum diisi di .env`);
+  const rpcUrl = cfg.rpcEnv;
+  if (!hasRpcEnv(cfg.rpcEnv)) throw new Error(`${cfg.rpcEnv} belum diisi di .env`);
   const contract = result.contract;
   const decimals = result.decimals;
   const unit: DexSimAmountUnit = side === "sell" && amountUnit === "token" ? "token" : "usd";
@@ -1640,17 +2038,29 @@ export async function simulateDexPools(
 
 export const DEX_CACHE_TTL_MS = 5 * 60_000;
 const DEX_ERROR_TTL_MS = 60_000;
-const SERVER_CONCURRENCY = 2;
-const JOB_GAP_MS = 250;
+const DEX_RETRYABLE_TTL_MS = 4_000;
+const DEX_PARTIAL_TTL_MS = 15_000;
+const SERVER_CONCURRENCY = 12;
+const JOB_GAP_MS = 40;
+const REFINE_CONCURRENCY = 2;
 
 type CacheEntry = { at: number; ttl: number; result?: DexPoolsResult; error?: string };
 const cache = new Map<string, CacheEntry>();
 const inflight = new Map<string, Promise<DexPoolsResult>>();
 let active = 0;
+let refineActive = 0;
 let lastStart = 0;
 const waiters: Array<() => void> = [];
+const refineWaiters: Array<() => void> = [];
 
-async function acquire(): Promise<void> {
+async function acquire(background = false): Promise<void> {
+  if (background) {
+    while (refineActive >= REFINE_CONCURRENCY) {
+      await new Promise<void>((resolve) => refineWaiters.push(resolve));
+    }
+    refineActive += 1;
+    return;
+  }
   while (active >= SERVER_CONCURRENCY) {
     await new Promise<void>((resolve) => waiters.push(resolve));
   }
@@ -1660,7 +2070,12 @@ async function acquire(): Promise<void> {
   if (wait > 0) await sleep(wait);
 }
 
-function release(): void {
+function release(background = false): void {
+  if (background) {
+    refineActive -= 1;
+    refineWaiters.shift()?.();
+    return;
+  }
   active -= 1;
   waiters.shift()?.();
 }
@@ -1671,43 +2086,135 @@ export function dexCacheKey(chain: string, contract: string, sizeUsd: number): s
   return `${chain}|${addr}|${Math.round(sizeUsd * 100) / 100}`;
 }
 
+function isRetryableDexMessage(message: string | undefined): boolean {
+  return Boolean(message && /429|rate|limit|timeout|HTTP 5|paused|fetch failed/i.test(message));
+}
+
+function resultFailedEmpty(result: DexPoolsResult | undefined): boolean {
+  if (!result) return false;
+  if (result.pools.length > 0) return false;
+  return result.warnings.some((w) => isRetryableDexMessage(w) || /^multicall=/.test(w) || /HTTP 429/.test(w));
+}
+
+function buildTrace(
+  chain: string,
+  contract: string,
+  result: DexPoolsResult | undefined,
+  opts: DetectOptions,
+  totalMs: number,
+  cached: boolean,
+  errors: string[] = [],
+): DexPoolTrace {
+  const priced = result?.pools.filter((p) => p.midUsd != null).length;
+  return {
+    chain,
+    contract,
+    token: shortDexToken(contract, result?.symbol),
+    cached,
+    detail: opts.detail === true,
+    partial: result?.partial,
+    totalMs,
+    sources: [...(opts.timings ?? [])],
+    errors: [
+      ...(result?.warnings?.filter((w) => /multicall=|gagal|belum diisi/i.test(w) && !/^discover=/.test(w)) ?? []),
+      ...errors.filter((e) => !/^discover=/.test(e)),
+    ],
+    poolCount: result?.pools.length ?? 0,
+    pricedCount: priced,
+  };
+}
+
+function logTrace(trace: DexPoolTrace): void {
+  console.log(formatDexTrace(trace));
+}
+
+const refineInflight = new Map<string, Promise<void>>();
+
+function scheduleRefine(chain: string, contract: string, opts: DetectOptions & { force?: boolean }): void {
+  const key = dexCacheKey(chain, contract, opts.sizeUsd);
+  if (refineInflight.has(key)) return;
+  const job = (async () => {
+    try {
+      await getDexPools(chain, contract, { ...opts, detail: true, force: false, background: true });
+    } catch {
+      // log sudah di getDexPools
+    }
+  })().finally(() => {
+    refineInflight.delete(key);
+  });
+  refineInflight.set(key, job);
+}
+
 export async function getDexPools(
   chain: string,
   contract: string,
-  opts: DetectOptions & { force?: boolean },
-): Promise<{ result: DexPoolsResult; cached: boolean }> {
+  opts: DetectOptions & { force?: boolean; fresh?: boolean; background?: boolean },
+): Promise<{ result: DexPoolsResult; cached: boolean; trace: DexPoolTrace }> {
   const key = dexCacheKey(chain, contract, opts.sizeUsd);
   const now = Date.now();
+  const t0 = Date.now();
+  const timings: DexSourceTiming[] = opts.timings ?? [];
+  if (!opts.timings) opts.timings = timings;
+  const bypassCache = opts.force === true || opts.fresh === true;
+  if (bypassCache) cache.delete(key);
   const hit = cache.get(key);
-  if (hit && !opts.force && now - hit.at < hit.ttl) {
-    if (hit.result) return { result: hit.result, cached: true };
-    throw new Error(hit.error ?? "error");
+  if (hit && !bypassCache && now - hit.at < hit.ttl) {
+    const usable = hit.result && !(opts.detail === true && hit.result.partial);
+    if (usable && hit.result) {
+      const trace = buildTrace(chain, contract, hit.result, opts, Date.now() - t0, true);
+      logTrace(trace);
+      return { result: hit.result, cached: true, trace };
+    }
+    if (hit.error && !(opts.detail === true && hit.result?.partial)) {
+      const trace = buildTrace(chain, contract, hit.result, opts, Date.now() - t0, true, [hit.error]);
+      logTrace(trace);
+      throw new Error(hit.error);
+    }
   }
   const running = inflight.get(key);
-  if (running) return { result: await running, cached: false };
+  if (running && !bypassCache) {
+    const result = await running;
+    const trace = buildTrace(chain, contract, result, opts, Date.now() - t0, false);
+    return { result, cached: false, trace };
+  }
+  const background = opts.background === true;
   const job = (async () => {
-    await acquire();
+    await acquire(background);
     try {
       return chain === "SOL" ? await detectSolanaPools(contract, opts) : await detectDexPools(chain, contract, opts);
     } finally {
-      release();
+      release(background);
     }
   })();
-  inflight.set(key, job);
+  if (!bypassCache) inflight.set(key, job);
   try {
     const result = await job;
-    cache.set(key, { at: Date.now(), ttl: DEX_CACHE_TTL_MS, result });
+    if (resultFailedEmpty(result)) {
+      // Jangan simpan pools=0 karena error sebagai hasil normal (TTL panjang).
+      cache.set(key, { at: Date.now(), ttl: DEX_RETRYABLE_TTL_MS, result });
+    } else {
+      const ttl = result.partial ? DEX_PARTIAL_TTL_MS : DEX_CACHE_TTL_MS;
+      cache.set(key, { at: Date.now(), ttl, result });
+    }
     if (cache.size > 2000) {
       const cutoff = Date.now() - DEX_CACHE_TTL_MS;
       for (const [k, v] of cache) if (v.at < cutoff) cache.delete(k);
     }
-    return { result, cached: false };
+    const trace = buildTrace(chain, contract, result, opts, Date.now() - t0, false);
+    logTrace(trace);
+    if (result.partial && opts.detail !== true) scheduleRefine(chain, contract, opts);
+    return { result, cached: false, trace };
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    if (!/belum diisi/.test(message)) cache.set(key, { at: Date.now(), ttl: DEX_ERROR_TTL_MS, error: message });
+    if (!/belum diisi/.test(message)) {
+      const ttl = isRetryableDexMessage(message) ? DEX_RETRYABLE_TTL_MS : DEX_ERROR_TTL_MS;
+      cache.set(key, { at: Date.now(), ttl, error: message });
+    }
+    const trace = buildTrace(chain, contract, undefined, opts, Date.now() - t0, false, [message]);
+    logTrace(trace);
     throw error;
   } finally {
-    inflight.delete(key);
+    if (inflight.get(key) === job) inflight.delete(key);
   }
 }
 
@@ -1765,13 +2272,8 @@ const SEL_ALLOWANCE = "dd62ed3e";
 const SEL_APPROVE = "095ea7b3";
 const EVM_ADDR = /^0x[0-9a-fA-F]{40}$/;
 
-async function rpcRaw(rpcUrl: string, method: string, params: unknown[]): Promise<unknown> {
-  const json = (await postJson(rpcUrl, { jsonrpc: "2.0", id: rpcId++, method, params })) as {
-    result?: unknown;
-    error?: { message?: string };
-  };
-  if (json?.error) throw new Error(`RPC: ${(json.error.message ?? "error").slice(0, 200)}`);
-  return json?.result;
+async function rpcRaw(rpcEnv: string, method: string, params: unknown[]): Promise<unknown> {
+  return rpcCall({ envName: rpcEnv, method, params, priority: "high" });
 }
 
 export async function getSwapQuote(req: SwapQuoteRequest): Promise<SwapQuote> {
@@ -1781,8 +2283,8 @@ export async function getSwapQuote(req: SwapQuoteRequest): Promise<SwapQuote> {
   const cfg = getDexChainConfig(req.chain);
   const sw = getSwapDex(req.chain, req.dex);
   if (!cfg || !sw) throw new Error("DEX/chain ini belum didukung untuk swap");
-  const rpcUrl = getRpcUrl(req.chain);
-  if (!rpcUrl) throw new Error(`${cfg.rpcEnv} belum diisi di .env`);
+  const rpcUrl = cfg.rpcEnv;
+  if (!hasRpcEnv(cfg.rpcEnv)) throw new Error(`${cfg.rpcEnv} belum diisi di .env`);
   if (!EVM_ADDR.test(req.contract) || !EVM_ADDR.test(req.pool) || !EVM_ADDR.test(req.quoteToken)) throw new Error("Alamat tidak valid");
   const owner = req.owner && EVM_ADDR.test(req.owner) ? req.owner : null;
   const base = cfg.bases.find((b) => b.address.toLowerCase() === req.quoteToken.toLowerCase());
@@ -1888,8 +2390,8 @@ export async function estimateSwapGas(req: SwapGasRequest): Promise<{ gas: strin
   const chain = SWAP_CHAINS[req.chain as SwapChainKey];
   const cfg = getDexChainConfig(req.chain);
   if (!chain || !cfg) throw new Error("Chain tidak didukung");
-  const rpcUrl = getRpcUrl(req.chain);
-  if (!rpcUrl) throw new Error(`${cfg.rpcEnv} belum diisi di .env`);
+  const rpcUrl = cfg.rpcEnv;
+  if (!hasRpcEnv(cfg.rpcEnv)) throw new Error(`${cfg.rpcEnv} belum diisi di .env`);
   if (!EVM_ADDR.test(req.from) || !EVM_ADDR.test(req.to) || !/^0x[0-9a-fA-F]*$/.test(req.data)) throw new Error("Parameter tidak valid");
   // Allowlist: (a) panggil fungsi swap yang tepat di router/Vault yang dikenal, atau (b) approve() dengan spender router/Vault itu.
   const selectorsByTarget = new Map<string, string>();

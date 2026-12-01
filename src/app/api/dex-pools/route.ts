@@ -18,6 +18,9 @@ export async function POST(request: Request) {
     sizeUsd?: unknown;
     hintUsd?: unknown;
     force?: unknown;
+    fresh?: unknown;
+    detail?: unknown;
+    background?: unknown;
     mode?: unknown;
     side?: unknown;
     amountUsd?: unknown;
@@ -86,8 +89,15 @@ export async function POST(request: Request) {
     }
   }
   try {
-    const { result, cached } = await getDexPools(chain, contract, { sizeUsd, hintUsd, force: body.force === true });
-    return reply({ ok: true, result, cached });
+    const { result, cached, trace } = await getDexPools(chain, contract, {
+      sizeUsd,
+      hintUsd,
+      force: body.force === true,
+      fresh: body.fresh === true || body.fresh === 1 || body.fresh === "1",
+      detail: body.detail === true,
+      background: body.background === true,
+    });
+    return reply({ ok: true, result, cached, trace });
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     return reply({ ok: false, code: "error", error: message.slice(0, 240) });

@@ -19,7 +19,8 @@ export type DexId =
   | "meteora"
   | "quickswapv2"
   | "quickswapv3"
-  | "pancakeinf";
+  | "pancakeinf"
+  | "pumpswap";
 
 export const DEX_LABELS: Record<DexId, string> = {
   univ2: "Uni V2",
@@ -41,6 +42,7 @@ export const DEX_LABELS: Record<DexId, string> = {
   quickswapv2: "QuickSwap V2",
   quickswapv3: "QuickSwap V3",
   pancakeinf: "Pancake Infinity",
+  pumpswap: "PumpSwap",
 };
 
 export type DexPoolInfo = {
@@ -126,11 +128,36 @@ export type DexPoolsResult = {
   dexes: DexId[];
   fetchedAt: number;
   warnings: string[];
+  /** true jika hop / PumpSwap / scan event masih dilanjutkan di latar belakang. */
+  partial?: boolean;
+};
+
+/** Timing satu sumber di /api/dex-pools (untuk log server + panel UI). */
+export type DexSourceTiming = {
+  source: string;
+  ms: number;
+  pools?: number;
+  error?: string;
+  cached?: boolean;
+};
+
+export type DexPoolTrace = {
+  chain: string;
+  contract: string;
+  token: string;
+  cached: boolean;
+  detail?: boolean;
+  partial?: boolean;
+  totalMs: number;
+  sources: DexSourceTiming[];
+  errors: string[];
+  poolCount: number;
+  pricedCount?: number;
 };
 
 export type DexPoolsResponse =
-  | { ok: true; result: DexPoolsResult; cached: boolean }
-  | { ok: false; code: "no-rpc" | "unsupported-chain" | "bad-request" | "error"; error: string };
+  | { ok: true; result: DexPoolsResult; cached: boolean; trace?: DexPoolTrace }
+  | { ok: false; code: "no-rpc" | "unsupported-chain" | "bad-request" | "error"; error: string; trace?: DexPoolTrace };
 
 /** Pool di bawah likuiditas ini tidak ikut menentukan Best DEX / Gap (mid pool kering sering ngaco). */
 const SUMMARY_MIN_LIQ_USD = 1_000;
@@ -156,14 +183,28 @@ export function summarizeMid(pools: DexPoolInfo[]): { best: DexPoolInfo | null; 
     list.push(p);
     byDex.set(p.dex, list);
   }
+  let maxScore = 0;
+  for (const list of byDex.values()) {
+    for (const p of list) {
+      if (p.thin) continue;
+      const s = poolDepthScore(p) ?? 0;
+      if (s > maxScore) maxScore = s;
+    }
+  }
+  // "Dalam": tidak tipis, dan kedalaman >= max($10, 5% kedalaman terdalam) agar pool $2K tidak
+  // mengalahkan pool $9.6M hanya karena mid-nya 3 bps lebih tinggi.
+  const minDeep = Math.max(SUMMARY_MIN_LIQ_USD * FULL_RANGE_DEPTH_RATIO, maxScore * 0.05);
   const reps: DexPoolInfo[] = [];
   for (const list of byDex.values()) {
-    // "Dalam" = kedalaman aktif setara pool full-range dengan TVL >= SUMMARY_MIN_LIQ_USD (pool tipis/out-of-range tidak ikut).
-    const deep = list.filter((p) => !p.thin && (poolDepthScore(p) ?? 0) >= SUMMARY_MIN_LIQ_USD * FULL_RANGE_DEPTH_RATIO);
-    const pick = deep.length
-      ? deep.reduce((a, b) => ((b.midUsd ?? 0) > (a.midUsd ?? 0) ? b : a))
-      : list.reduce((a, b) => ((poolDepthScore(b) ?? -1) > (poolDepthScore(a) ?? -1) ? b : a));
-    reps.push(pick);
+    const deep = list.filter((p) => !p.thin && (poolDepthScore(p) ?? 0) >= minDeep);
+    if (!deep.length) continue; // DEX tanpa pool cukup dalam tidak ikut Best DEX / gap
+    reps.push(deep.reduce((a, b) => ((b.midUsd ?? 0) > (a.midUsd ?? 0) ? b : a)));
+  }
+  if (!reps.length) {
+    // fallback: pool terdalam per DEX (token yang semua pool-nya kecil)
+    for (const list of byDex.values()) {
+      reps.push(list.reduce((a, b) => ((poolDepthScore(b) ?? -1) > (poolDepthScore(a) ?? -1) ? b : a)));
+    }
   }
   let best: DexPoolInfo | null = null;
   let worst: DexPoolInfo | null = null;
@@ -215,7 +256,7 @@ export type DexSimResult = {
 
 export type DexSimResponse =
   | { ok: true; sim: DexSimResult; cached: boolean }
-  | { ok: false; code: "no-rpc" | "unsupported-chain" | "bad-request" | "error"; error: string };
+  | { ok: false; code: "no-rpc" | "unsupported-chain" | "bad-request" | "error"; error: string; trace?: DexPoolTrace };
 
 /** Ubah jumlah token manusia ke satuan raw pakai desimal token (tanpa konversi USD). */
 export function tokenAmountToRaw(amount: number | string, decimals: number): bigint {

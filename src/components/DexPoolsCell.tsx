@@ -12,8 +12,10 @@ import {
   dexPoolKey,
   isValidDexAddress,
   type DexPoolInfo,
+  type DexPoolTrace,
   type DexPoolsResponse,
   type DexPoolsResult,
+  type DexSourceTiming,
   type DexSimAmountUnit,
   type DexSimResponse,
   type DexSimResult,
@@ -30,29 +32,43 @@ import {
   PoolDbColumnPicker,
   PoolDbSummary,
 } from "@/components/PoolDbSummary";
+import {
+  allocWantedScope,
+  bumpJobToFront,
+  cache,
+  clearWantedScope,
+  enqueue,
+  getDexFetchLogs,
+  getDexQueueSnapshot,
+  hydrate,
+  isDexJobStuck,
+  isDexQueueKeyCurrent,
+  listeners,
+  loading,
+  noRpc,
+  pinWantedKey,
+  prioritize,
+  pump,
+  queuedKeys,
+  readSizeUsd,
+  reloadOne,
+  reloadWantedFresh,
+  scheduleEmit,
+  setWantedScope,
+  targetKey,
+  type DexFetchLogEntry,
+  type DexTarget,
+} from "@/lib/dex-pools-client-queue";
 
-// ---------- konfigurasi antrian ----------
-const DEX_FRESH_MS = 5 * 60_000;
-const DEX_ERROR_MS = 60_000;
-const DEX_NO_RPC_RECHECK_MS = 60_000;
-const DEX_CONCURRENCY = 2;
-const DEX_JOB_GAP_MS = 350;
-const DEX_MAX_RETRIES = 3;
-const DEX_STORAGE_KEY = "arbit-dex-pools-cache-v2"; // v2: ringkasan pakai harga mid
-const DEX_MAX_STORED = 150;
-const COMPARE_SETTINGS_KEY = "arbit.compare.settings.v4";
-
-export type DexTarget = { chain: string; contract: string; hintUsd: number | null };
-
-type DexEntry =
-  | { status: "ok"; at: number; result: DexPoolsResult }
-  | { status: "error"; at: number; error: string };
+export type { DexFetchLogEntry, DexTarget } from "@/lib/dex-pools-client-queue";
+export { getDexFetchLogs, getDexQueueSnapshot, isDexQueueKeyCurrent, reloadWantedFresh } from "@/lib/dex-pools-client-queue";
 
 export type DexCellState =
   | { kind: "none"; reason: string }
   | { kind: "idle" }
   | { kind: "queued" }
   | { kind: "loading" }
+  | { kind: "stuck"; phase: "queued" | "loading" }
   | { kind: "no-rpc"; error: string }
   | { kind: "error"; error: string }
   | { kind: "ok"; result: DexPoolsResult };
@@ -138,197 +154,22 @@ function tabButtonLabel(tab: DexContractTab, tabs: DexContractTab[]): string {
   return clashes > 1 ? `${base} ${shortAddr(tab.contract)}` : base;
 }
 
-function targetKey(chain: string, contract: string, sizeUsd: number): string {
-  return `${chain}|${chain === "SOL" ? contract : contract.toLowerCase()}|${sizeUsd}`;
-}
-
-// ---------- store modul (dibagi semua sel) ----------
-const cache = new Map<string, DexEntry>();
-const loading = new Set<string>();
-const queue: Array<{ key: string; target: DexTarget; sizeUsd: number; attempt: number }> = [];
-const queuedKeys = new Set<string>();
-const listeners = new Set<() => void>();
-let running = 0;
-let lastStart = 0;
-/** RPC belum diisi, per chain (ETH_RPC_URL / BSC_RPC_URL / POLYGON_RPC_URL). */
-const noRpc = new Map<string, { error: string; at: number }>();
-let hydrated = false;
-let persistTimer: ReturnType<typeof setTimeout> | undefined;
-
-function emit() {
-  for (const fn of listeners) fn();
-}
-
-let emitScheduled = false;
-function scheduleEmit() {
-  if (emitScheduled) return;
-  emitScheduled = true;
-  queueMicrotask(() => {
-    emitScheduled = false;
-    emit();
-  });
-}
-
-function hydrate() {
-  if (hydrated || typeof window === "undefined") return;
-  hydrated = true;
-  try {
-    const raw = window.localStorage.getItem(DEX_STORAGE_KEY);
-    if (!raw) return;
-    const parsed = JSON.parse(raw) as Record<string, DexEntry>;
-    const now = Date.now();
-    for (const [key, entry] of Object.entries(parsed ?? {})) {
-      if (entry?.status === "ok" && now - entry.at < DEX_FRESH_MS && entry.result) cache.set(key, entry);
-    }
-  } catch {
-    // abaikan cache rusak
-  }
-}
-
-function persist() {
-  if (typeof window === "undefined") return;
-  if (persistTimer) clearTimeout(persistTimer);
-  persistTimer = setTimeout(() => {
-    try {
-      const now = Date.now();
-      const ok = [...cache.entries()]
-        .filter(([, e]) => e.status === "ok" && now - e.at < DEX_FRESH_MS)
-        .sort((a, b) => b[1].at - a[1].at)
-        .slice(0, DEX_MAX_STORED);
-      window.localStorage.setItem(DEX_STORAGE_KEY, JSON.stringify(Object.fromEntries(ok)));
-    } catch {
-      // storage penuh / diblokir
-    }
-  }, 300);
-}
-
-function isFresh(entry: DexEntry | undefined, now = Date.now()): boolean {
-  if (!entry) return false;
-  return now - entry.at < (entry.status === "ok" ? DEX_FRESH_MS : DEX_ERROR_MS);
-}
-
-/** true jika job baru masuk antrian. */
-function enqueue(target: DexTarget, sizeUsd: number, force = false): boolean {
-  const key = targetKey(target.chain, target.contract, sizeUsd);
-  if (queuedKeys.has(key) || loading.has(key)) return false;
-  if (!force && isFresh(cache.get(key))) return false;
-  if (force) cache.delete(key);
-  queue.push({ key, target, sizeUsd, attempt: 0 });
-  queuedKeys.add(key);
-  return true;
-}
-
-/** true jika ada job yang baru dijalankan. */
-function pump(): boolean {
-  const now = Date.now();
-  let started = 0;
-  let i = 0;
-  while (running < DEX_CONCURRENCY && i < queue.length) {
-    const job = queue[i];
-    const nr = noRpc.get(job.target.chain);
-    if (nr && now - nr.at < DEX_NO_RPC_RECHECK_MS) {
-      i += 1;
-      continue;
-    }
-    queue.splice(i, 1);
-    queuedKeys.delete(job.key);
-    running += 1;
-    loading.add(job.key);
-    started += 1;
-    void runJob(job);
-  }
-  if (started > 0) scheduleEmit();
-  return started > 0;
-}
-
-async function runJob(job: { key: string; target: DexTarget; sizeUsd: number; attempt: number }) {
-  const wait = lastStart + DEX_JOB_GAP_MS - Date.now();
-  lastStart = Math.max(Date.now(), lastStart + DEX_JOB_GAP_MS);
-  if (wait > 0) await new Promise((r) => setTimeout(r, wait));
-  let requeue = false;
-  try {
-    const response = await fetch("/api/dex-pools", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      cache: "no-store",
-      body: JSON.stringify({
-        chain: job.target.chain,
-        contract: job.target.contract,
-        sizeUsd: job.sizeUsd,
-        hintUsd: job.target.hintUsd,
-      }),
-    });
-    if (response.status === 429 || response.status >= 500) {
-      throw Object.assign(new Error(`HTTP ${response.status}`), { retryable: true });
-    }
-    const data = (await response.json().catch(() => null)) as DexPoolsResponse | null;
-    if (!data) throw Object.assign(new Error("Respons kosong"), { retryable: true });
-    if (data.ok) {
-      noRpc.delete(job.target.chain);
-      cache.set(job.key, { status: "ok", at: Date.now(), result: data.result });
-      persist();
-    } else if (data.code === "no-rpc") {
-      noRpc.set(job.target.chain, { error: data.error, at: Date.now() });
-      requeue = true; // tunggu RPC diisi, coba lagi nanti
-    } else {
-      const retryable = /429|rate|limit|timeout|HTTP 5/i.test(data.error);
-      if (retryable && job.attempt < DEX_MAX_RETRIES) throw Object.assign(new Error(data.error), { retryable: true });
-      cache.set(job.key, { status: "error", at: Date.now(), error: data.error });
-    }
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    const retryable = (error as { retryable?: boolean }).retryable || error instanceof TypeError;
-    if (retryable && job.attempt < DEX_MAX_RETRIES) {
-      const backoff = 1000 * 2 ** job.attempt;
-      job.attempt += 1;
-      loading.delete(job.key);
-      running -= 1;
-      scheduleEmit();
-      setTimeout(() => {
-        if (!queuedKeys.has(job.key)) {
-          queue.unshift(job);
-          queuedKeys.add(job.key);
-        }
-        pump();
-      }, backoff);
-      return;
-    }
-    cache.set(job.key, { status: "error", at: Date.now(), error: message });
-  } finally {
-    if (loading.has(job.key)) {
-      loading.delete(job.key);
-      running -= 1;
-    }
-  }
-  if (requeue && !queuedKeys.has(job.key)) {
-    queue.push({ ...job, attempt: 0 });
-    queuedKeys.add(job.key);
-    setTimeout(pump, DEX_NO_RPC_RECHECK_MS + 50);
-  }
-  pump();
-  scheduleEmit();
-}
-
-function readSizeUsd(): number {
-  if (typeof window === "undefined") return 100;
-  try {
-    const raw = window.localStorage.getItem(COMPARE_SETTINGS_KEY);
-    const parsed = raw ? (JSON.parse(raw) as { modalUsd?: unknown }) : null;
-    const value = Number(parsed?.modalUsd);
-    return Number.isFinite(value) && value > 0 ? value : 100;
-  } catch {
-    return 100;
-  }
-}
-
 // ---------- hook + context ----------
 export type DexLookup = {
   enabled: boolean;
   sizeUsd: number;
   get: (target: { chain: string; contract: string } | null) => DexCellState;
   refresh: (target: DexTarget) => void;
+  /** Paksa refetch token ini: buang cache klien, abort job, bypass cache server (fresh=1). */
+  reload: (target: DexTarget) => void;
+  /** Reload semua baris yang sedang tampil di tabel. */
+  reloadCurrent: () => void;
   /** Antrikan fetch jika belum ada cache segar (untuk tab yang dibuka belakangan). */
   ensure: (target: DexTarget) => void;
+  /** Fetch lengkap (hop + PumpSwap/getLogs) — dipakai saat modal dibuka. */
+  ensureDetail: (target: DexTarget) => void;
+  /** Baris terlihat: lompat ke depan antrian. */
+  prioritize: (target: DexTarget, visible: boolean) => void;
   progress: { total: number; done: number; pending: number };
 };
 
@@ -375,14 +216,31 @@ export function useDexPools(targets: DexTarget[], enabled: boolean): DexLookup {
     // eslint-disable-next-line react-hooks/exhaustive-deps -- signature adalah isi targets
   }, [signature]);
 
+  const scopeIdRef = useRef(0);
+  if (scopeIdRef.current === 0) scopeIdRef.current = allocWantedScope();
+
   useEffect(() => {
-    if (!enabled || uniqueTargets.length === 0) return;
+    const id = scopeIdRef.current;
+    if (!enabled || uniqueTargets.length === 0) {
+      setWantedScope(id, [], false);
+      return;
+    }
+    const keys = uniqueTargets.map((item) => targetKey(item.chain, item.contract, sizeUsd));
+    setWantedScope(id, keys, true);
     let added = false;
     for (const item of uniqueTargets) {
       if (enqueue(item, sizeUsd)) added = true;
     }
     if (added) pump();
+    else scheduleEmit();
   }, [enabled, signature, sizeUsd, uniqueTargets]);
+
+  useEffect(() => {
+    const id = scopeIdRef.current;
+    return () => {
+      clearWantedScope(id);
+    };
+  }, []);
 
   const get = useCallback(
     (target: { chain: string; contract: string } | null): DexCellState => {
@@ -391,10 +249,10 @@ export function useDexPools(targets: DexTarget[], enabled: boolean): DexLookup {
       const key = targetKey(target.chain, target.contract, sizeUsd);
       const entry = cache.get(key);
       if (entry?.status === "ok") return { kind: "ok", result: entry.result };
-      if (loading.has(key)) return { kind: "loading" };
+      if (loading.has(key)) return isDexJobStuck(key) ? { kind: "stuck", phase: "loading" } : { kind: "loading" };
       const nr = noRpc.get(target.chain);
       if (nr) return { kind: "no-rpc", error: nr.error };
-      if (queuedKeys.has(key)) return { kind: "queued" };
+      if (queuedKeys.has(key)) return isDexJobStuck(key) ? { kind: "stuck", phase: "queued" } : { kind: "queued" };
       if (entry?.status === "error") return { kind: "error", error: entry.error };
       // Target yang hook ini akan fetch (mis. /pool): tampil antri sebelum effect jalan.
       if (uniqueTargets.some((item) => item.chain === target.chain && (item.chain === "SOL" ? item.contract === target.contract : item.contract.toLowerCase() === target.contract.toLowerCase()))) {
@@ -407,20 +265,44 @@ export function useDexPools(targets: DexTarget[], enabled: boolean): DexLookup {
 
   const refresh = useCallback(
     (target: DexTarget) => {
-      const added = enqueue(target, sizeUsd, true);
-      const idx = queue.findIndex((j) => j.key === targetKey(target.chain, target.contract, sizeUsd));
-      if (idx > 0) queue.unshift(...queue.splice(idx, 1));
-      noRpc.delete(target.chain);
-      if (added) pump();
-      else scheduleEmit();
+      reloadOne(target, sizeUsd);
     },
     [sizeUsd],
   );
 
+  const reload = refresh;
+
+  const reloadCurrent = useCallback(() => {
+    reloadWantedFresh();
+  }, []);
+
   const ensure = useCallback(
     (target: DexTarget) => {
+      pinWantedKey(targetKey(target.chain, target.contract, sizeUsd));
       if (!enqueue(target, sizeUsd)) return;
       pump();
+    },
+    [sizeUsd],
+  );
+
+  const ensureDetail = useCallback(
+    (target: DexTarget) => {
+      const key = targetKey(target.chain, target.contract, sizeUsd);
+      pinWantedKey(key);
+      if (!enqueue(target, sizeUsd, false, true)) {
+        bumpJobToFront(key);
+        return;
+      }
+      bumpJobToFront(key);
+      pump();
+    },
+    [sizeUsd],
+  );
+
+  const prioritizeTarget = useCallback(
+    (target: DexTarget, visible: boolean) => {
+      prioritize(target, sizeUsd, visible);
+      if (visible) pump();
     },
     [sizeUsd],
   );
@@ -437,7 +319,7 @@ export function useDexPools(targets: DexTarget[], enabled: boolean): DexLookup {
     return { total: uniqueTargets.length, done, pending };
   }, [tick, uniqueTargets, sizeUsd]);
 
-  return { enabled, sizeUsd, get, refresh, ensure, progress };
+  return { enabled, sizeUsd, get, refresh, reload, reloadCurrent, ensure, ensureDetail, prioritize: prioritizeTarget, progress };
 }
 
 // ---------- tampilan ----------
@@ -493,6 +375,7 @@ function dexPoolUrl(p: DexPoolInfo, chain: string): string {
   if (p.dex === "sushi") return `https://www.sushi.com/ethereum/pool/v2/${p.pool}`;
   if (p.dex === "balancer" && p.poolId) return `https://balancer.fi/pools/ethereum/v2/${p.poolId}`;
   if (p.dex === "orca") return `https://www.orca.so/pools/${p.pool}`;
+  if (p.dex === "pumpswap") return `https://solscan.io/account/${p.pool}`;
   if (p.dex === "meteora" && p.note?.startsWith("DLMM")) return `https://app.meteora.ag/dlmm/${p.pool}`;
   if (chain === "SOL") return `https://solscan.io/account/${p.pool}`;
   if (chain === "BEP20") return `https://bscscan.com/address/${p.pool}`;
@@ -649,7 +532,7 @@ function openSwap(result: DexPoolsResult, pool: DexPoolInfo) {
 }
 
 /** File logo lokal di public/dex-logos (svg/png). */
-const DEX_LOGO: Record<DexId, string> = {
+const DEX_LOGO: Partial<Record<DexId, string>> = {
   univ2: "uniswap.svg",
   univ3: "uniswap.svg",
   univ4: "uniswap.svg",
@@ -688,14 +571,15 @@ const DEX_VER: Partial<Record<DexId, string>> = {
 
 function DexLogo({ dex }: { dex: DexId }) {
   const [broken, setBroken] = useState(false);
-  if (broken) {
+  const file = DEX_LOGO[dex];
+  if (broken || !file) {
     return <span className="dex-logo dex-logo-fallback">{DEX_LABELS[dex].charAt(0)}</span>;
   }
   return (
     // eslint-disable-next-line @next/next/no-img-element
     <img
-      className={`dex-logo dex-logo-${DEX_LOGO[dex].replace(/\.\w+$/, "")}`}
-      src={`/dex-logos/${DEX_LOGO[dex]}`}
+      className={`dex-logo dex-logo-${file.replace(/\.\w+$/, "")}`}
+      src={`/dex-logos/${file}`}
       alt={DEX_LABELS[dex]}
       width={18}
       height={18}
@@ -1289,6 +1173,8 @@ export function DexTooltip({
                     <td title={p.note}>
                       {p.untradeable ? (
                         <span className="dex-pop-status is-bad">untradeable</span>
+                      ) : p.midUsd == null ? (
+                        <span className="dex-pop-status is-warn">tanpa harga USD</span>
                       ) : (
                         <span className="dex-pop-status is-ok">OK</span>
                       )}
@@ -1414,6 +1300,32 @@ function DexPoolTableSkeleton() {
   );
 }
 
+function DexReloadGlyph() {
+  return (
+    <svg width="10" height="10" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+      <path d="M13.5 8a5.5 5.5 0 1 1-1.36-3.6l-1.14.3A4.2 4.2 0 1 0 12.2 9h1.3A5.5 5.5 0 0 1 13.5 8zm.5-5v3.2h-3.2l1.16-1.16A6.5 6.5 0 1 0 14.7 9h-1.32A5.2 5.2 0 1 1 11.4 3.7L14 2.2V3z" />
+    </svg>
+  );
+}
+
+function DexCellReloadBtn({ onClick, title }: { onClick: () => void; title: string }) {
+  return (
+    <button
+      type="button"
+      className="dex-cell-reload"
+      title={title}
+      aria-label={title}
+      onClick={(event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        onClick();
+      }}
+    >
+      <DexReloadGlyph />
+    </button>
+  );
+}
+
 export const DexPoolsCell = memo(function DexPoolsCell({
   contracts,
   hintUsd,
@@ -1439,6 +1351,14 @@ export const DexPoolsCell = memo(function DexPoolsCell({
     !activeTab ? { kind: "none", reason: "" } : !activeTab.supported ? { kind: "unsupported" } : lookup ? lookup.get(activeTab) : { kind: "none", reason: "" };
 
   const ensure = lookup?.ensure;
+  const ensureDetail = lookup?.ensureDetail;
+  const prioritizeRow = lookup?.prioritize;
+  const obsRef = useRef<HTMLSpanElement>(null);
+  const box = (node: ReactNode) => (
+    <span ref={obsRef} className="dex-cell-obs">
+      {node}
+    </span>
+  );
 
   useEffect(() => {
     if (open && !wasOpen.current) setTabIndex(defaultDexTabIndex(tabs));
@@ -1446,9 +1366,29 @@ export const DexPoolsCell = memo(function DexPoolsCell({
   }, [open, contractsSig]);
 
   useEffect(() => {
-    if (!open || !activeTab?.supported || !ensure) return;
-    ensure({ chain: activeTab.chain, contract: activeTab.contract, hintUsd });
-  }, [open, activeKey, activeTab?.supported, activeTab?.chain, activeTab?.contract, ensure, hintUsd]);
+    if (!open || !activeTab?.supported) return;
+    const t = { chain: activeTab.chain, contract: activeTab.contract, hintUsd };
+    (ensureDetail ?? ensure)?.(t);
+  }, [open, activeKey, activeTab?.supported, activeTab?.chain, activeTab?.contract, ensure, ensureDetail, hintUsd]);
+
+  useEffect(() => {
+    if (!target || !prioritizeRow) return;
+    const row: DexTarget = { chain: target.chain, contract: target.contract, hintUsd };
+    const el = obsRef.current;
+    if (!el || typeof IntersectionObserver === "undefined") {
+      prioritizeRow(row, true);
+      return () => prioritizeRow(row, false);
+    }
+    const io = new IntersectionObserver(
+      ([entry]) => prioritizeRow(row, Boolean(entry?.isIntersecting)),
+      { rootMargin: "120px 0px", threshold: 0.01 },
+    );
+    io.observe(el);
+    return () => {
+      io.disconnect();
+      prioritizeRow(row, false);
+    };
+  }, [target?.chain, target?.contract, hintUsd, prioritizeRow]);
 
   useEffect(() => {
     if (!open) return;
@@ -1517,6 +1457,21 @@ export const DexPoolsCell = memo(function DexPoolsCell({
         </div>
       </div>
     );
+  } else if (activeState.kind === "stuck") {
+    modalBody = (
+      <div className="dex-modal-dexpane">
+        <div className="down dex-pop-empty">
+          Fetch macet ({activeState.phase === "loading" ? "memuat" : "antri"} &gt;20 dtk).{" "}
+          <button
+            type="button"
+            className="btn-ghost"
+            onClick={() => lookup?.reload({ chain: activeTab.chain, contract: activeTab.contract, hintUsd })}
+          >
+            ↻ Reload
+          </button>
+        </div>
+      </div>
+    );
   } else if (activeState.kind === "queued" || activeState.kind === "loading" || activeState.kind === "idle") {
     modalBody = (
       <div className="dex-modal-dexpane">
@@ -1573,38 +1528,65 @@ export const DexPoolsCell = memo(function DexPoolsCell({
       </span>
     ) : null;
 
+  const reloadThis = () => {
+    if (!target) return;
+    lookup?.reload({ chain: target.chain, contract: target.contract, hintUsd });
+  };
+  const cellBox = (node: ReactNode, opts?: { stuck?: boolean; error?: boolean }) =>
+    box(
+      <span className={`dex-cell-wrap${opts?.stuck ? " is-stuck" : ""}${opts?.error ? " is-error" : ""}`}>
+        {node}
+        {target ? <DexCellReloadBtn onClick={reloadThis} title="Reload DEX pool koin ini" /> : null}
+      </span>,
+    );
+
   // Status prefetch (bukan tombol) sampai data pertama ada — biar kelihatan koin mana yang punya pool.
   if (target) {
     if (state.kind === "none") {
-      return <span className="muted" title={state.reason}>-</span>;
+      return box(<span className="muted" title={state.reason}>-</span>);
     }
     if (state.kind === "queued" || state.kind === "idle") {
-      return <span className="dex-status muted" title="Masuk antrian deteksi">antri…</span>;
+      return cellBox(<span className="dex-status muted" title="Masuk antrian deteksi">antri…</span>);
     }
     if (state.kind === "loading") {
-      return <span className="dex-status muted">memuat…</span>;
+      return cellBox(<span className="dex-status muted">memuat…</span>);
+    }
+    if (state.kind === "stuck") {
+      return cellBox(
+        <button
+          type="button"
+          className="dex-status down"
+          title="Fetch macet (>20 dtk) — klik untuk reload"
+          onClick={reloadThis}
+        >
+          macet
+        </button>,
+        { stuck: true },
+      );
     }
     if (state.kind === "no-rpc") {
-      return (
+      return cellBox(
         <span className="dex-status down" title={state.error}>
           RPC?
-        </span>
+        </span>,
+        { error: true },
       );
     }
     if (state.kind === "error") {
-      return (
+      return cellBox(
         <button
           type="button"
           className="dex-status down"
           title={`${state.error} — klik untuk coba lagi`}
-          onClick={() => lookup?.refresh({ chain: target.chain, contract: target.contract, hintUsd })}
+          onClick={reloadThis}
         >
-          error ↻
-        </button>
+          error
+        </button>,
+        { error: true },
       );
     }
     if (primaryEmpty && extraCount === 0) {
-      return <span className="muted" title={result?.warnings.join(" · ") || "Tidak ada pool yang cocok"}>-</span>;
+      return cellBox(<span className="muted" title={result?.warnings.join(" · ") || "Tidak ada pool yang cocok"}>-</span>);
     }
   }
 
@@ -1635,7 +1617,7 @@ export const DexPoolsCell = memo(function DexPoolsCell({
     <span className="muted">–</span>
   );
 
-  return (
+  return cellBox(
     <>
       <button
         type="button"
@@ -1686,6 +1668,122 @@ export const DexPoolsCell = memo(function DexPoolsCell({
             document.body,
           )
         : null}
-    </>
+    </>,
   );
 });
+
+function formatLogTime(at: number): string {
+  return new Date(at).toLocaleTimeString("id-ID", { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false });
+}
+
+function formatSources(sources?: DexSourceTiming[]): string {
+  if (!sources?.length) return "";
+  return sources
+    .map((s) => {
+      const n = s.pools != null ? `${s.pools}/` : "";
+      const cache = s.cached ? " cache" : "";
+      const err = s.error ? ` ${s.error}` : "";
+      return `${s.source} ${n}${s.ms}ms${cache}${err}`;
+    })
+    .join(" · ");
+}
+
+/** Panel log fetch DEX: antrian, waktu, sumber, error. Dipakai di tabel utama dan Manifest. */
+export function DexPoolsLogPanel({ enabled }: { enabled: boolean }) {
+  const [open, setOpen] = useState(false);
+  const [tick, setTick] = useState(0);
+  useEffect(() => {
+    const fn = () => setTick((v) => v + 1);
+    listeners.add(fn);
+    return () => {
+      listeners.delete(fn);
+    };
+  }, []);
+  const lookup = useContext(DexContext);
+  if (!enabled) return null;
+  void tick;
+  const logs = getDexFetchLogs();
+  const q = getDexQueueSnapshot();
+  const last = logs.find((row) => isDexQueueKeyCurrent(row.id)) ?? logs[0];
+  const errCount = logs.filter((row) => isDexQueueKeyCurrent(row.id) && (row.status === "error" || row.status === "no-rpc")).length;
+  const summary =
+    q.running + q.queued > 0
+      ? `${q.running} jalan · ${q.queued} antri`
+      : last
+        ? `${last.status}${last.clientMs != null ? ` ${last.clientMs}ms` : ""}`
+        : "belum ada fetch";
+  return (
+    <div className="dex-fetch-log">
+      <button
+        type="button"
+        className="btn-ghost dex-fetch-log-btn"
+        aria-expanded={open}
+        onClick={() => setOpen((v) => !v)}
+        title="Log fetch DEX Pools"
+      >
+        Log DEX
+        <span className="muted">{summary}</span>
+        {q.stuck > 0 ? <span className="down">{q.stuck} macet</span> : null}
+        {errCount > 0 ? <span className="down">{errCount} err</span> : null}
+      </button>
+      {lookup?.enabled ? (
+        <button
+          type="button"
+          className="btn-ghost dex-reload-btn"
+          title="Buang cache baris yang tampil, abort job yang macet, dan fetch ulang (bypass cache server)"
+          onClick={() => lookup.reloadCurrent()}
+        >
+          ↻ Reload DEX
+        </button>
+      ) : null}
+      {open ? (
+        <div className="dex-fetch-log-panel" role="log" aria-label="Log fetch DEX Pools">
+          <div className="dex-fetch-log-head muted">
+            Antrian halaman ini: {q.running} jalan · {q.queued} menunggu{q.stuck > 0 ? ` · ${q.stuck} macet` : ""}. Baris di luar tabel saat ini tidak diantrikan.
+          </div>
+          {logs.length === 0 ? (
+            <div className="muted dex-fetch-log-empty">Belum ada permintaan DEX Pools di sesi ini.</div>
+          ) : (
+            <ul className="dex-fetch-log-list">
+              {logs.map((row) => {
+                const src = formatSources(row.sources);
+                const errs = row.errors?.filter(Boolean).join(" · ");
+                const ms =
+                  row.clientMs != null
+                    ? `${row.clientMs}ms${row.serverMs != null ? ` (server ${row.serverMs}ms)` : ""}`
+                    : row.serverMs != null
+                      ? `server ${row.serverMs}ms`
+                      : "";
+                const current = isDexQueueKeyCurrent(row.id);
+                const stuck = current && (row.status === "loading" || row.status === "queued") && isDexJobStuck(row.id);
+                const flags = [
+                  row.cached ? "cache" : null,
+                  row.partial ? "partial" : null,
+                  current ? null : "lama",
+                  stuck ? "macet" : null,
+                ]
+                  .filter(Boolean)
+                  .join(" ");
+                return (
+                  <li key={`${row.id}-${row.at}`} className={`dex-fetch-log-row is-${row.status}${current ? "" : " is-stale"}${stuck ? " is-stuck" : ""}`}>
+                    <span className="dex-fetch-log-time muted">{formatLogTime(row.at)}</span>
+                    <span className="dex-fetch-log-token">
+                      {row.chain} {row.token || (row.contract.length > 10 ? `${row.contract.slice(0, 4)}…${row.contract.slice(-4)}` : row.contract)}
+                    </span>
+                    <span className={`dex-fetch-log-status${row.status === "error" || row.status === "no-rpc" ? " down" : ""}`}>
+                      {row.status}
+                      {ms ? ` ${ms}` : ""}
+                      {flags ? ` ${flags}` : ""}
+                    </span>
+                    {src ? <span className="muted dex-fetch-log-src">{src}</span> : null}
+                    {errs ? <span className="down dex-fetch-log-err">{errs}</span> : null}
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+        </div>
+      ) : null}
+    </div>
+  );
+}

@@ -2164,7 +2164,11 @@ html[data-theme="light"] .compare-contract.is-native {
 
 .dex-pop-table th.num { font-family: var(--font-ui); }
 
-.dex-pop-table tbody td { color: var(--table-cell); }
+.dex-pop-table tbody td {
+  color: var(--table-cell);
+  font-size: 11.5px;
+  line-height: 1.4;
+}
 
 .dex-pop-table tbody tr:hover td {
   background: var(--hover);
@@ -2187,6 +2191,10 @@ html[data-theme="light"] .compare-contract.is-native {
 }
 
 .dex-pop-status.is-ok { color: var(--up); background: var(--up-soft); }
+.dex-pop-status.is-warn {
+  color: var(--warning, #d4a017);
+}
+
 .dex-pop-status.is-bad { color: var(--down); background: var(--down-soft); }
 
 .dex-pop-note {
@@ -2399,6 +2407,29 @@ html[data-theme="light"] .compare-contract.is-native {
   vertical-align: 1px;
 }
 .pool-db-tag-weak { border-color: var(--border-strong); color: var(--muted); }
+/* Tombol orderbook kompak di tabel DB, ukuran mirip tombol copy (.dex-pop-addr). */
+.pool-db-ob {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  margin: 0;
+  padding: 0 3px;
+  height: auto;
+  min-height: 0;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--panel-2);
+  color: var(--muted);
+  font-size: 10px;
+  line-height: 1.4;
+  cursor: pointer;
+}
+.pool-db-ob:hover,
+.pool-db-ob:focus-visible {
+  color: var(--foreground);
+  border-color: var(--border-strong);
+  outline: none;
+}
 .pool-db-foot { margin-top: 6px; color: var(--muted); font-size: 10.5px; }
 .dex-pop.dex-pop-inline {
   position: static;
@@ -2669,3 +2700,175 @@ html[data-theme="light"] .compare-contract.is-native {
   white-space: nowrap;
   vertical-align: middle;
 }
+
+/* ---------- Manifest: Ada di (kontrak vs symbol) ---------- */
+.also-on-match-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 4px;
+  border-radius: 4px;
+  font-size: 9.5px;
+  line-height: 1.5;
+  border: 1px solid var(--border);
+  color: var(--muted);
+  white-space: nowrap;
+}
+.also-on-match-tag.is-contract {
+  border-color: color-mix(in srgb, var(--up) 55%, transparent);
+  background: color-mix(in srgb, var(--up) 14%, transparent);
+  color: var(--up);
+  font-weight: 600;
+}
+.also-on-match-tag.is-mismatch {
+  border-color: color-mix(in srgb, var(--down) 45%, transparent);
+  color: var(--down);
+}
+.also-on-match-symbol td,
+.also-on-match-mismatch td {
+  opacity: 0.72;
+}
+.also-on-match-mismatch .also-on-pop-ex-name {
+  text-decoration: line-through;
+  text-decoration-color: color-mix(in srgb, var(--down) 60%, transparent);
+}
+.manifest-adadi-badge {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 4px;
+}
+.manifest-adadi-contract {
+  color: var(--up);
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+.manifest-adadi-symbol {
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+.manifest-adadi-unit {
+  color: var(--muted);
+  font-size: 9.5px;
+}
+.manifest-token-row.is-favorite .sticky-coin {
+  box-shadow: inset 2px 0 0 #f5c14a;
+}
+.manifest-col-menu {
+  position: absolute;
+  right: 0;
+  z-index: 40;
+  margin-top: 4px;
+  width: 15rem;
+  max-width: calc(100vw - 2rem);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--panel-2);
+  padding: 8px;
+  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.35);
+}
+
+/* Log fetch DEX Pools (tabel utama + Manifest) */
+.dex-cell-obs { display: inline-flex; max-width: 100%; vertical-align: middle; align-items: center; }
+.dex-cell-wrap { display: inline-flex; align-items: center; gap: 4px; max-width: 100%; }
+.dex-cell-reload {
+  display: none;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  line-height: 0;
+}
+.dex-cell-obs:hover .dex-cell-reload,
+.dex-cell-obs:focus-within .dex-cell-reload,
+.dex-cell-wrap.is-stuck .dex-cell-reload,
+.dex-cell-wrap.is-error .dex-cell-reload {
+  display: inline-flex;
+}
+.dex-cell-reload:hover,
+.dex-cell-reload:focus-visible {
+  color: var(--foreground);
+  background: var(--panel-2);
+}
+.dex-fetch-log {
+  margin: 0 0 8px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+}
+.dex-fetch-log-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+}
+.dex-reload-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+}
+.dex-fetch-log-row.is-stuck .dex-fetch-log-status { color: var(--down); }
+.depth-reload-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+}
+.depth-cell-wrap { display: inline-flex; align-items: center; gap: 4px; max-width: 100%; }
+.depth-cell-reload {
+  display: none;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  line-height: 0;
+}
+.depth-cell-wrap:hover .depth-cell-reload,
+.depth-cell-wrap.is-error .depth-cell-reload,
+.depth-cell-wrap:focus-within .depth-cell-reload {
+  display: inline-flex;
+}
+.depth-cell-reload:hover,
+.depth-cell-reload:focus-visible {
+  color: var(--foreground);
+  background: var(--panel-2);
+}
+.dex-fetch-log-panel {
+  flex: 1 1 100%;
+  margin-top: 6px;
+  max-height: 12rem;
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--panel-2);
+  padding: 6px 8px;
+  font-size: 11px;
+  line-height: 1.4;
+}
+.dex-fetch-log-head { margin-bottom: 4px; }
+.dex-fetch-log-list { list-style: none; margin: 0; padding: 0; }
+.dex-fetch-log-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  padding: 3px 0;
+  border-top: 1px solid var(--border);
+}
+.dex-fetch-log-row:first-child { border-top: 0; }
+.dex-fetch-log-time { font-variant-numeric: tabular-nums; min-width: 4.6rem; }
+.dex-fetch-log-token { font-weight: 600; }
+.dex-fetch-log-src, .dex-fetch-log-err { flex: 1 1 100%; }
