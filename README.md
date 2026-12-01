@@ -1,5 +1,7 @@
 # Arbit Scanner
 
+Konteks lengkap proyek (lokasi, aturan, arsitektur, status): lihat [CONTEXT.md](./CONTEXT.md).
+
 Aplikasi web untuk mengambil data harga spot dari API REST resmi exchange, menyimpannya ke SQLite, lalu menampilkannya di tabel. Saat ini percobaan pertama hanya **Kraken**, dan hanya pair dengan quote **USD**.
 
 Tidak memakai `ccxt` dan tidak memakai WebSocket. Tabel di web selalu membaca data dari database hasil fetch terakhir.

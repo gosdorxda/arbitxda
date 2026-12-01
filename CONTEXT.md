@@ -1,0 +1,226 @@
+# CONTEXT.md — Arbit Scanner
+
+Dokumen konteks proyek untuk agen / developer yang membuka folder ini.
+Baca ini dulu sebelum mengubah kode. Jangan mengandalkan `README.md` saja (masih versi awal, hampir hanya Kraken) dan jangan menimpa `AGENTS.md` (blok aturan Next.js yang ditulis ulang otomatis oleh `next dev`).
+
+Terakhir ditinjau: 1 Desember 2026, sekitar 08:45 (zona waktu Asia/Jakarta). Isi diselaraskan dengan kode di folder ini, bukan dari ingatan.
+
+---
+
+## 1. Apa aplikasi ini
+
+Scanner arbitrase spot CEX (crypto). Aplikasi web mengambil harga ticker dari **API REST publik resmi** tiap exchange, menyimpan ke SQLite, lalu menampilkan peluang di tabel. Ada juga halaman Manifest (listing CEX vs pool DEX), Compare, Scanner, Favorit, dan halaman Pool.
+
+- Stack: **Next.js 16.4.6** (App Router) + React 19 + TypeScript. Dev dan build memakai **Turbopack saja** (`next dev`, `next build`). Jangan pernah `next build --webpack` atau `--webpack`.
+- Database: SQLite lewat modul bawaan Node (`node:sqlite`), tanpa `better-sqlite3` / native addon. File: `data/arbit.db` (path bisa diubah lewat `DATABASE_PATH`).
+- Node.js **22.13+** (diuji di Node 24). Lihat `engines` di `package.json`.
+- **Tidak memakai ccxt. Tidak memakai WebSocket.**
+- Hanya API REST yang terdokumentasi resmi, program on-chain resmi, dan SDK resmi. DexScreener / GeckoTerminal hanya untuk diagnosis, bukan sumber data. Jupiter **bukan** sumber quote.
+- Filter quote CEX: umumnya **USD dan/atau USDT**. Pengecualian di kode (percaya kode, bukan anggapan umum):
+  - Hanya USDT: AsterDEX, Binance Alpha, Biconomy, CoinW, Phemex, WEEX.
+  - Hanya USD (USDT sengaja dilewati): Crypto.com Exchange.
+  - Kraken: quote `ZUSD` atau `USD`.
+- Pair volume 0 dan bid/ask kosong **tetap diambil dan ditampilkan**.
+- Tokenized stocks (xStock, rToken, Ondo, dll.) dan token leverage (3L/3S, UP/DOWN, dll.) **dibuang** di jalur fetch bersama (`src/lib/exchanges/stock-filter.ts`). Adapter baru boleh set `isStock` / `isLeveraged` di `MarketInfo` jika exchange punya flag resmi.
+
+---
+
+## 2. Lokasi dan alur kerja
+
+| Tempat | Path | Peran |
+|---|---|---|
+| Box (salinan kerja bot) | `/workspace/arbit-scanner` | Tempat bot mengedit kode. Bukan git remote. |
+| Laptop gosdorxda | `D:\AI\arbit` | Tanpa git. Sudah disinkronkan semalam (30 Nov / 1 Des 2026) dari box. Bukan tempat push. |
+| **PC ini (DESKTOP-TVM8SM7)** | `C:\Users\gosdo\Desktop\AI\arbit` | **Repo git + GitHub Desktop. Satu-satunya tempat commit/push.** |
+| VPS | `ubuntu@43.153.192.206` `/opt/arbit` | Produksi. Situs: https://arbitin.website. Proses PM2 bernama `arbit`. |
+
+Alur yang benar:
+
+1. Bot / agen mengedit di box, lalu menyalin file ke PC (staging dulu, lalu `Move-Item` ke repo; jangan menimpa `.env`, `node_modules`, `.next`, atau `data\arbit.db`).
+2. User yang commit dan push dari **PC** (GitHub Desktop). Jangan ikutkan `.env` atau database.
+3. User yang update VPS, dengan perintah:
+
+```bash
+cd /opt/arbit && git pull && npm ci && npm run build && pm2 restart arbit --update-env
+```
+
+4. User yang restart `npm run dev` sendiri (laptop/PC). Agen jangan me-restart dev server.
+
+Deploy ke laptop/PC: salin ke path staging di luar repo (contoh `arbit-stage-*/file`), baru `Move-Item` ke dalam folder proyek, lalu verifikasi SHA256. Copy langsung ke dalam repo bisa ditolak alatnya.
+
+Laptop **tidak** dipakai untuk git. PC offline artinya perubahan sesi belum ada di mesin git — jangan anggap laptop dan PC otomatis sama.
+
+---
+
+## 3. Aturan keras (jangan dilanggar)
+
+- Jangan pernah mencetak, men-commit, atau membagikan isi `.env`, API key, private key, atau URL RPC yang mengandung key. Kalau perlu, sebut **nama variabel** saja.
+- Jangan menimpa `.env`, `node_modules`, `.next`, atau `data\arbit.db` (di box: `data/arbit.db`).
+- Backup DB dulu sebelum deploy yang menyentuh data. Contoh backup yang sudah ada di PC: `data\arbit.db.bak-sync-20261201-083723`.
+- User yang mengisi RPC / API key sendiri di `.env`. Jangan minta key di chat.
+- Swap DEX: **wallet browser saja**. Server tidak pernah menandatangani transaksi. User mengonfirmasi setiap tx di MetaMask. Endpoint `swapquote` / `swapgas` di `/api/dex-pools` bersifat baca saja.
+- Jangan pakai API tidak terdokumentasi, scraping, atau Jupiter sebagai sumber quote.
+- Konfirmasi dulu sebelum langkah git yang merusak (force-push, reset --hard, amend commit yang sudah di-push, dll.).
+- Jangan menimpa `AGENTS.md`.
+- File yang di-ignore git (lihat `.gitignore`): `.env`, `*.env`, `/data/`, `node_modules`, `.next`, `*.tsbuildinfo`, `next-env.d.ts`. Di root PC ada sisa file `doc_2026-11-12_09-45-35.env` — jangan dibaca, jangan di-commit, jangan dicetak.
+
+---
+
+## 4. Variabel environment (nama saja, tanpa nilai)
+
+Sumber nama: `.env.example`. Default jika `ENABLED_EXCHANGES` kosong: `kraken` (`src/lib/env.ts`).
+
+**Wajib / utama**
+
+- `ENABLED_EXCHANGES` — daftar id exchange dipisah koma. 31 id yang terdaftar di `registry.ts` (urutan di `.env.example`): `kraken,bingx,lbank,bybit,bitget,gate,poloniex,bitrue,mexc,htx,fameex,xt,bifinance,hotcoin,bigone,cryptocom,asterdex,toobit,ourbit,mgbx,btse,pionex,coinw,weex,phemex,dextrade,p2pb2b,safetrade,binance-alpha,cexio,biconomy`.
+- Status per 1 Des 2026: `.env` di **PC ini sudah memuat ke-31 nama itu, termasuk `safetrade`**.
+- Di **VPS jangan ikutkan `safetrade`**: IP VPS kena HTTP 403 Cloudflare dari SafeTrade. Saat menambah exchange baru ke VPS, tambahkan `cexio` dan `biconomy` jika belum ada, tetap tanpa `safetrade`.
+- `DATABASE_PATH` — default `./data/arbit.db`.
+
+**RPC** (boleh beberapa URL dipisah koma: round-robin + failover 429 / 5xx / timeout). Dijelaskan di `.env.example`.
+
+- `ETH_RPC_URL` — Uniswap V2/V3/V4, Sushi, Curve, Balancer, quote CoW on-chain via Multicall3. Kosong = kolom DEX Pools tampil `RPC?`.
+- `BSC_RPC_URL` — PancakeSwap V2/V3, THENA, Biswap. Kosong = token BEP20 tampil `RPC?`.
+- `POLYGON_RPC_URL` — QuickSwap V2/V3, Uniswap V3. Kosong = tab Polygon tampil `butuh POLYGON_RPC_URL`.
+- `SOL_RPC_URL` — validasi mint/desimal (`getTokenSupply`), **wajib** untuk deteksi PumpSwap (`getProgramAccounts`) dan simulasi Orca. Kosong = Raydium/Orca/Meteora *listing* tetap jalan; PumpSwap dilewati dengan peringatan; sim Orca tidak jalan.
+
+Status per 1 Des 2026 (dicek ulang ~09:00): keempat variabel RPC **sudah ada barisnya di `.env` PC, tetapi nilainya masih kosong**. User perlu mengisi sendiri di PC dan VPS. HTTP 403 pada multicall biasanya berarti RPC menolak (bukan rate limit 429): ganti/tambah URL, atau key/allowlist di provider.
+
+**API key read-only (opsional, untuk status deposit/withdraw, kadang kontrak)**
+
+Ada di `.env.example`: `BINGX_API_KEY` / `BINGX_API_SECRET`, `BYBIT_API_KEY` / `BYBIT_API_SECRET`, `MEXC_API_KEY` / `MEXC_API_SECRET`, `CRYPTOCOM_API_KEY` / `CRYPTOCOM_API_SECRET`, `OURBIT_API_KEY` / `OURBIT_API_SECRET`, `BTSE_API_KEY` / `BTSE_API_SECRET`, `PHEMEX_API_KEY` / `PHEMEX_API_SECRET`.
+
+Dicontohkan dalam komentar (belum wajib): `KRAKEN_API_KEY` / `KRAKEN_API_SECRET`, `BINANCE_API_KEY` / `BINANCE_API_SECRET`, `LBANK_API_KEY` / `LBANK_API_SECRET`.
+
+Tanpa key (endpoint publik) menurut `.env.example`: Bitget, Gate, Poloniex, Bitrue, HTX, FameEX, XT, BiFinance, Hotcoin, BigONE, AsterDEX, Toobit, MGBX, Pionex, CoinW, WEEX, Dex-Trade, P2PB2B, SafeTrade, Binance Alpha. Dex-Trade / P2PB2B / Binance Alpha: tidak ada endpoint resmi status depo/wd (kolom kosong). BTSE: ada status jaringan, tidak ada alamat kontrak di API. Crypto.com: depo/wd signed, tanpa alamat kontrak di skema resmi.
+
+Catatan PC: `.env` di mesin ini juga punya nama `LATOKEN_API_KEY` / `LATOKEN_API_SECRET` yang **tidak** ada di `.env.example` dan **tidak** ada adapter Latoken di `registry.ts` (sisa lama). Jangan dicetak nilainya. UZX sengaja dilewati (tidak ada dokumentasi REST publik resmi) — disebut di komentar `.env.example`.
+
+---
+
+## 5. Peta arsitektur
+
+### 5.1 Inti CEX
+
+- `src/lib/exchanges/*.ts` — satu file adapter per exchange + `registry.ts`, `stock-filter.ts`, `spot-urls.ts`.
+- Interface `ExchangeAdapter` di `src/lib/types.ts`: `id`, `name`, `fetchTickers()`, `fetchOrderBook()`, opsional `spotUrl`, `buildEnrichPlan` / `enrichBidAsk` / `enrichDeposit`.
+- `src/lib/db.ts` — skema dan akses SQLite. Tabel: `exchanges`, `markets`, `tickers_latest`, `ticker_history`, `orderbook_snapshots`, `asset_networks`, `fetch_logs`, `raw_responses`, `blacklist`, `favorites`.
+- `src/lib/fetch-service.ts`, `enrich-service.ts`, `http.ts`, `rate-limit.ts`, `calc.ts`, `contracts.ts`, `chainstatus.ts`.
+- Rute API utama: `src/app/api/fetch/route.ts` (POST `?exchange=kraken` atau `?exchange=all`), `tickers`, `status`, `orderbook`, `depth`, `enrich-status`, `blacklist`, `favorites`, `manifest`, `manifest/depth`, `dex-pools`, `pool-summary`, `scan`, `search`, `compare`.
+
+### 5.2 Halaman UI
+
+Nav (`AppNav.tsx`): `/` Tabel, `/compare`, `/favorites`, `/scanner`, `/manifest`, `/pool`.
+
+- Tabel utama: `src/components/TickersTable.tsx` + `Dashboard.tsx`. Kolom "Ada di", pemilih visibilitas kolom, thead sticky, filter **min Ada di** (`filters.minAlsoOn`, default 0), waktu fetch relatif (`RelativeTime`, "Fetch terakhir: …"). Perubahan CSS sering baru kelihatan setelah user restart `npm run dev`.
+- Manifest: `src/lib/manifest.ts`, `manifest-types.ts`, `also-on.ts`, `ManifestPage.tsx`, `AlsoOnCell.tsx`, `DepthBar.tsx`. Ukuran halaman default **`MANIFEST_PAGE_SIZE = 35`**. Ada di cocokkan kontrak vs simbol (`matchKind`: `contract` / `symbol` / `mismatch`). Kolom DEX Pools. Blacklist koin. Favorit memakai baris DB `favorites` dengan `exchange = "manifest"` dan `raw_symbol =` base mint (favorit Manifest tidak tampil di halaman `/favorites`). Depth/orderbook **di-fetch sekali per market** (baris yang tampil / baru muncul), tanpa refresh berkala; tombol **↻ Reload depth** untuk ulang. Bid/ask/spread kontrak yang dibuka diambil live dari orderbook resmi (bukan ticker yang bisa telat ~1 menit).
+- Favorit CEX: `FavoritesPage.tsx` (bukan yang `exchange = "manifest"`).
+- Pool: `/pool` → `PoolPage.tsx`. Ringkasan DB compact: `PoolDbSummary.tsx` (`compact`).
+- Compare / Scanner: `ComparePage.tsx`, `ScannerPage.tsx` (scan dari data fetch terakhir di DB).
+
+### 5.3 DEX Pools
+
+File inti:
+
+- `src/lib/dex-pools.ts` — deteksi EVM (Multicall3, factory `getPair`/`getPool` dulu).
+- `src/lib/dex-pools-solana.ts` — Raydium / Orca / Meteora / hop harga.
+- `src/lib/dex-pumpswap.ts` — PumpSwap.
+- `src/lib/dex-pools-evm-discover.ts` — discovery `eth_getLogs`.
+- `src/lib/dex-stable-tokens.ts` — stable USD tambahan sebagai quote.
+- `src/lib/rpc-endpoints.ts` — parse URL koma, round-robin, concurrency per endpoint (max 2 total, max 1 low-priority), pace, backoff Retry-After, circuit breaker discovery 3 menit setelah 3× rate-limit.
+- `src/lib/dex-pools-client-queue.ts` + `src/components/DexPoolsCell.tsx` + `src/app/api/dex-pools/route.ts`.
+- Tipe: `dex-pools-types.ts`. Swap EVM: `dex-swap-types.ts`, `DexSwapModal.tsx` (ethers v6). Sim Orca: `dex-sim-orca.ts`.
+
+**Stable tambahan** (`dex-stable-tokens.ts`; USDC/USDT/WETH/WBNB/WPOL/DAI ETH/BUSD sudah di config chain):
+
+- Solana: PYUSD `2b1kV6DkPAnxd5ixfnxCpjxmKwqjjaYmCZfHsFu24GXo`, USDG, USD1, USDS, CASH, JupUSD, FDUSD.
+- Ethereum: PYUSD, USDe, USDS, FDUSD, USD1, RLUSD, USDG.
+- BSC: FDUSD, USD1, DAI (Binance-Peg).
+- Polygon: DAI, PYUSD.
+
+**Solana — semua pair:** lawan yang bukan stable dihargai lewat hop resmi (Raydium `mint/price` atau pool stable/SOL). Jika tidak ada harga USD, pool tetap ditampilkan berstatus **`tanpa harga USD`** dan **tidak ikut** Best DEX / gap / ref. `MAX_POOLS_PER_DEX = 16`.
+
+**Best DEX / gap** (`summarizeMid` di `dex-pools-types.ts`): pool "dalam" = tidak `thin`, dan skor kedalaman ≥ max($10, 5% skor terdalam). Likuiditas di bawah `$1000` pada umumnya tidak menentukan Best DEX, kecuali fallback (semua pool kecil). Skor kedalaman: `activeDepthUsd`, atau 1% TVL untuk pool full-range.
+
+**PumpSwap:** program `pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA`, discovery `getProgramAccounts` (discriminator + memcmp mint; fallback `dataSize` 271 / 287 / 300 / 301). Hasil kosong di-cache 10 menit. Butuh `SOL_RPC_URL`. Kalau RPC menolak GPA (403/disabled), deteksi dimatikan untuk sesi itu.
+
+**EVM discovery:** probe pabrik (`getPair`/`getPool`) selalu di jalur utama dulu. `eth_getLogs` di-cache di `data/dex-event-cache/` (tidak menulis `arbit.db`). Di jalur request, `discoverEvmPools` dipanggil dengan `waitMs: 0` — hanya baca cache / `discover=pending`; scan jalan di latar, prioritas rendah. Algebra tidak di-scan getLogs (tidak terindeks token; tetap whitelist `poolByPair`).
+
+**Jalur cepat vs modal:** fetch sel = lite (anggaran Solana 4 detik, PumpSwap wait max 1 detik, getLogs cache-only). Modal / refine = `detail: true` (anggaran Solana 8 detik, PumpSwap wait max 3 detik, hop lengkap). Ada cache TTL di memori (dan cache klien).
+
+**Antrian klien** (`dex-pools-client-queue.ts`): concurrency **8** (bukan 5) + refine max 2. Hanya baris yang sedang tampil (scope "wanted"); job baris yang sudah keluar tabel di-drop dan di-abort. `IntersectionObserver` di `DexPoolsCell` untuk prioritas visibilitas. Status **macet** setelah **20 detik** (`DEX_STUCK_MS`). Tombol **↻ Reload DEX** (`fresh=1`, bypass cache server) dan reload per baris. Panel **Log DEX**. Console server: baris `[dex-pools]` per request.
+
+**Orca 429 (penting):** limiter per-host `api.orca.so` (concurrency 1, pace 200 ms), timeout **3 detik**, circuit **60 detik** setelah 429, cache positif 3 menit / negatif 30 detik. Saat circuit terbuka, fetch Orca di-skip supaya Raydium/Meteora/PumpSwap tetap keluar. Hop harga juga `allowOrca = false` jika breaker terbuka.
+
+**Simulasi quote Solana:**
+
+- Raydium: API compute resmi (`transaction-v1.raydium.io` / `compute/swap-base-in`).
+- PumpSwap: constant-product, 25 bps (lp 20 + protocol 5). **Creator fee belum dihitung.**
+- Orca: `@orca-so/whirlpools-core` `swapQuoteByInputToken`, butuh `SOL_RPC_URL`. Paket ini ada di `next.config.ts` → `serverExternalPackages` bersama `node:sqlite`.
+- Meteora: listing dari Data API resmi (DLMM + DAMM v2) sudah ada; **simulasi quote belum** (SDK resmi `@meteora-ag/dlmm` / `@meteora-ag/cp-amm-sdk` belum dipasang). Jangan pakai Jupiter sebagai pengganti quote resmi.
+
+**Swap:** EVM saja, single pool, MetaMask, ethers v6. Server merakit calldata / estimasi gas, tidak sign. Solana (Raydium, Orca, PumpSwap, Meteora) **belum didukung** tombol Swap. CoW / beberapa DEX juga tidak swappable lewat tombol ini (`isPoolSwappable`).
+
+`next.config.ts` juga set `typescript.ignoreBuildErrors: true` (menghemat memori/waktu build di VPS rendah RAM). Tetap jalankan `npx tsc --noEmit` secara manual saat mengubah tipe.
+
+---
+
+## 6. Status terkini (1 Desember 2026, ~08:40–08:45 Asia/Jakarta)
+
+- 26 file sesi (perbaikan DEX/Orca, Manifest 35 baris, dll.) sudah di-sync box → PC. SHA file itu cocok saat sync. DB PC di-backup ke `data\arbit.db.bak-sync-20261201-083723`. `.env` dan DB live tidak disentuh.
+- **Koreksi terhadap catatan "belum di-commit":** user sudah commit dan push dari PC. `main` di `origin/main`, commit `399d027` pesan `up`, waktu **2026-12-01 08:41:30 +0700 (Asia/Jakarta)**. Saat dokumen ini ditulis, working tree bersih (sebelum `CONTEXT.md` / pointer README ditambahkan).
+- `package.json` menambah `@orca-so/whirlpools-core`. **Sudah terpasang** di PC: `@orca-so/whirlpools-core@3.1.1` ada di `node_modules` (tanggal 1 Des 2026 08:51:53), `package-lock.json` ikut diperbarui jam 08:51:53 dan entri Orca-nya sudah masuk commit `399d027` (working tree tidak menunjukkan perubahan `package-lock.json`). Jadi `npm install` **tidak perlu diulang** kecuali `package.json` berubah lagi.
+- Catatan sebelumnya "node_modules masih 28 Nov / paket Orca belum terpasang" sudah **tidak berlaku** (diperbaiki 1 Des 2026 09:xx setelah `npm install` dijalankan).
+- Orphan di DB PC: `latoken` masih punya **1.179 baris** di `tickers_latest` (dan di `markets`) padahal `latoken` tidak ada di `registry.ts` maupun `ENABLED_EXCHANGES`. Baris ini tidak akan pernah ter-prune, karena `pruneMissingPairs` hanya jalan untuk exchange yang di-fetch. Bersihkan manual (`DELETE FROM tickers_latest/markets WHERE exchange='latoken'`) **setelah** backup DB.
+- Log fetch terakhir di `fetch_logs`: **25 Nov 2026 23:44 UTC** (`latoken`); exchange lain terakhir 25 Nov 23:28 UTC. Artinya tabel yang tampil sekarang berisi data 25–26 Nov, bukan hari ini.
+- Pending user:
+  1. Update VPS: `cd /opt/arbit && git pull && npm ci && npm run build && pm2 restart arbit --update-env` (jika belum).
+  2. Isi `ETH_RPC_URL`, `BSC_RPC_URL`, `POLYGON_RPC_URL`, `SOL_RPC_URL` di `.env` PC dan VPS (boleh beberapa URL dipisah koma). Status PC 1 Des 2026: keempat baris **ada tapi nilainya kosong**.
+  3. Di VPS, `ENABLED_EXCHANGES`: tambah `cexio` dan `biconomy` jika belum; **jangan** sertakan `safetrade`.
+- Ide terbuka (belum dikerjakan): simulasi Meteora, creator fee PumpSwap, mungkin fetch depth sekali di tabel utama seperti Manifest.
+
+WOO X sudah dihapus dari kode (jangan ditambah lagi tanpa keputusan user). BloFin / Tapbit / Latoken tidak ada di `registry.ts`.
+
+---
+
+## 7. Cara menambah exchange dan cara tes
+
+Ikuti pola di `README.md` bagian "Cara menambah exchange baru", diselaraskan dengan kode sekarang:
+
+1. Buat adapter baru, misalnya `src/lib/exchanges/nama.ts`.
+2. Implementasikan `ExchangeAdapter` (`src/lib/types.ts`):
+   - `id` dan `name`
+   - `fetchTickers()` — REST resmi, rate limit exchange itu, normalisasi, saring quote USD/USDT (atau sesuai yang benar-benar disediakan API resmi; contoh Crypto.com hanya USD).
+   - `fetchOrderBook(rawSymbol, count)` — depth on-demand (default 20 level).
+   - Opsional: `spotUrl`, enrich depo/wd / kontrak jika ada endpoint resmi.
+3. Daftarkan di `src/lib/exchanges/registry.ts`.
+4. Jika API menandai saham atau leverage, set `isStock` / `isLeveraged`; filter bersama akan membuangnya.
+5. Tambahkan id di `ENABLED_EXCHANGES` pada `.env` (user yang mengisi). Jangan commit `.env`. Perbarui `.env.example` (nama saja, tanpa secret). Ingat: VPS tanpa `safetrade`.
+6. Tes: `npx tsc --noEmit`. Ubah CSS? Minta user restart `npm run dev` — perubahan CSS sering tidak kedeteksi hot-reload.
+7. Jangan pakai ccxt, WebSocket, atau endpoint tidak resmi.
+
+Bagian lain (database, tombol Fetch, tabel) biasanya tidak perlu diubah.
+
+---
+
+## 8. Perintah yang sering dipakai (user yang menjalankan)
+
+Dev (Turbopack, port 3000):
+
+```bash
+npm run dev
+```
+
+Cek tipe:
+
+```bash
+npx tsc --noEmit
+```
+
+Produksi VPS (setelah `git pull`):
+
+```bash
+npm ci && npm run build && pm2 restart arbit --update-env
+```
+
+Jangan `next build --webpack`. Jangan restart dev server dari agen.
