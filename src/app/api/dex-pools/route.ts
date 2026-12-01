@@ -20,6 +20,7 @@ export async function POST(request: Request) {
     force?: unknown;
     fresh?: unknown;
     detail?: unknown;
+    quick?: unknown;
     background?: unknown;
     mode?: unknown;
     side?: unknown;
@@ -95,6 +96,7 @@ export async function POST(request: Request) {
       force: body.force === true,
       fresh: body.fresh === true || body.fresh === 1 || body.fresh === "1",
       detail: body.detail === true,
+      quick: body.quick === true,
       background: body.background === true,
     });
     return reply({ ok: true, result, cached, trace });

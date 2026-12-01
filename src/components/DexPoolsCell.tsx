@@ -159,7 +159,7 @@ export type DexLookup = {
   enabled: boolean;
   sizeUsd: number;
   get: (target: { chain: string; contract: string } | null) => DexCellState;
-  refresh: (target: DexTarget) => void;
+  refresh: (target: DexTarget, opts?: { detail?: boolean }) => void;
   /** Paksa refetch token ini: buang cache klien, abort job, bypass cache server (fresh=1). */
   reload: (target: DexTarget) => void;
   /** Reload semua baris yang sedang tampil di tabel. */
@@ -228,8 +228,9 @@ export function useDexPools(targets: DexTarget[], enabled: boolean): DexLookup {
     const keys = uniqueTargets.map((item) => targetKey(item.chain, item.contract, sizeUsd));
     setWantedScope(id, keys, true);
     let added = false;
+    // Mode tabel: cukup tahu pool-nya ada di DEX mana + harga mid. Detail penuh menyusul saat modal dibuka.
     for (const item of uniqueTargets) {
-      if (enqueue(item, sizeUsd)) added = true;
+      if (enqueue(item, sizeUsd, false, false, false, true)) added = true;
     }
     if (added) pump();
     else scheduleEmit();
@@ -263,9 +264,14 @@ export function useDexPools(targets: DexTarget[], enabled: boolean): DexLookup {
     [tick, sizeUsd, uniqueTargets],
   );
 
+  /**
+   * Muat ulang satu token. `detail` hanya untuk "coba lagi" di dalam modal DEX.
+   * Halaman /pool memakai ini untuk setiap token yang di-paste — kalau dipaksa detail, satu
+   * permintaan bisa melewati batas waktu 16 detik (hop + CoW + quote) dan muncul "signal timeout".
+   */
   const refresh = useCallback(
-    (target: DexTarget) => {
-      reloadOne(target, sizeUsd);
+    (target: DexTarget, opts?: { detail?: boolean }) => {
+      reloadOne(target, sizeUsd, { detail: opts?.detail === true });
     },
     [sizeUsd],
   );
@@ -279,7 +285,7 @@ export function useDexPools(targets: DexTarget[], enabled: boolean): DexLookup {
   const ensure = useCallback(
     (target: DexTarget) => {
       pinWantedKey(targetKey(target.chain, target.contract, sizeUsd));
-      if (!enqueue(target, sizeUsd)) return;
+      if (!enqueue(target, sizeUsd, false, false, false, true)) return;
       pump();
     },
     [sizeUsd],
@@ -291,6 +297,7 @@ export function useDexPools(targets: DexTarget[], enabled: boolean): DexLookup {
       pinWantedKey(key);
       if (!enqueue(target, sizeUsd, false, true)) {
         bumpJobToFront(key);
+        pump();
         return;
       }
       bumpJobToFront(key);
@@ -569,6 +576,61 @@ const DEX_VER: Partial<Record<DexId, string>> = {
   pancakeinf: "INF",
 };
 
+/**
+ * Badge kolom DEX Pools: maksimal 3 ikon + "+N".
+ *
+ * `result.dexes` berisi SEMUA varian (univ2/univ3/univ4, pancakev2/v3/INF, …). Menampilkan semuanya
+ * membuat kolom melebar (BSC bisa 6 ikon). Jadi dikelompokkan per BRAND (file logo), satu ikon per
+ * brand, dan versi yang dipilih adalah versi milik Best DEX kalau ada.
+ */
+const MAX_PILL_BRANDS = 3;
+
+/** Peringkat versi supaya ikon yang tampil mewakili varian tertinggi saat bestDex tidak ada di brand itu. */
+const DEX_VERSION_RANK: Partial<Record<DexId, number>> = {
+  univ4: 4,
+  pancakeinf: 4,
+  univ3: 3,
+  pancakev3: 3,
+  thenav3: 3,
+  quickswapv3: 3,
+  univ2: 2,
+  pancakev2: 2,
+  thena: 2,
+  quickswapv2: 2,
+  thenafusion: 1,
+};
+
+function brandOf(dex: DexId): string {
+  return DEX_LOGO[dex] ?? dex;
+}
+
+function pickPillDexes(
+  dexes: DexId[],
+  bestDex: DexId | null,
+): { shown: DexId[]; hidden: number; hiddenLabels: string[] } {
+  const byBrand = new Map<string, DexId[]>();
+  for (const dex of dexes) {
+    const key = brandOf(dex);
+    const list = byBrand.get(key);
+    if (list) list.push(dex);
+    else byBrand.set(key, [dex]);
+  }
+  const brands = [...byBrand.values()].map((variants) => {
+    const preferred =
+      (bestDex ? variants.find((v) => v === bestDex) : undefined) ??
+      variants.reduce((a, b) => ((DEX_VERSION_RANK[b] ?? 0) > (DEX_VERSION_RANK[a] ?? 0) ? b : a));
+    return { preferred, variants };
+  });
+  // Brand milik Best DEX didahulukan supaya highlight tetap terlihat setelah dipangkas.
+  brands.sort((a, b) => Number(b.variants.includes(bestDex as DexId)) - Number(a.variants.includes(bestDex as DexId)));
+  const shownBrands = brands.slice(0, MAX_PILL_BRANDS);
+  const restBrands = brands.slice(MAX_PILL_BRANDS);
+  const shown = shownBrands.map((b) => b.preferred);
+  // Satu DEX per brand disembunyikan, jadi "+N" = jumlah brand yang tidak ditampilkan.
+  const hiddenLabels = restBrands.map((b) => DEX_LABELS[b.preferred]);
+  return { shown, hidden: hiddenLabels.length, hiddenLabels };
+}
+
 function DexLogo({ dex }: { dex: DexId }) {
   const [broken, setBroken] = useState(false);
   const file = DEX_LOGO[dex];
@@ -839,7 +901,7 @@ export function DexTooltip({
   const hiddenCount = countUntradeableRows(result.pools);
 
   return (
-    <div className={variant === "popover" ? "dex-modal-dexpane" : undefined}>
+    <div className={variant === "popover" ? "dex-modal-dexpane dex-modal-dexpane-embed" : "dex-pop-inline"}>
       {hideHead ? null : <DexPopHead symbol={result.symbol} chain={result.chain} contract={result.contract} />}
       {includeDb ? (
         <PoolDbSummary
@@ -1269,60 +1331,43 @@ export function DexTooltip({
   );
 }
 
-function DexPoolTableSkeleton() {
+/**
+ * Skeleton tabel DEX. Baris dibuat mengisi seluruh tinggi area (bukan jumlah tetap) supaya tidak ada
+ * ruang kosong bergaris di bawah tabel, dan nama kolom ikut jadi skeleton — jadi yang terlihat seperti
+ * tabel kosong, bukan label asli dengan placeholder.
+ */
+function DexPoolTableSkeleton({ fill = false }: { fill?: boolean }) {
   const shown = DEX_POP_COLUMNS.filter((c) => DEX_POP_COLS_DEFAULT[c.id]);
+  const numCols = new Set(["fee", "reserve", "liq", "active", "price"]);
+  const widthOf = (id: string) => (id === "pool" || id === "pair" ? 8 : id === "dex" ? 4 : 5.5);
   return (
-    <table className="dex-pop-table" aria-busy="true" aria-label="Memuat data DEX">
+    <table className={`dex-pop-table dex-pop-table-skeleton${fill ? " is-fill" : ""}`} aria-busy="true" aria-label="Memuat data DEX">
+      <colgroup>
+        {shown.map((c) => (
+          <col key={c.id} style={{ width: `${widthOf(c.id)}rem` }} />
+        ))}
+      </colgroup>
       <thead>
         <tr>
           {shown.map((c) => (
-            <th key={c.id} className={c.id === "fee" || c.id === "reserve" || c.id === "liq" || c.id === "price" ? "num" : c.id === "dex" ? "dex-pop-dexcell" : undefined}>
-              {c.label}
+            <th key={c.id} className={numCols.has(c.id) ? "num" : c.id === "dex" ? "dex-pop-dexcell" : undefined}>
+              <span className="dex-skel is-head" />
             </th>
           ))}
         </tr>
       </thead>
       <tbody>
-        {Array.from({ length: 6 }, (_, i) => (
+        {Array.from({ length: 14 }, (_, i) => (
           <tr key={i}>
             {shown.map((c) => (
-              <td
-                key={c.id}
-                className={c.id === "fee" || c.id === "reserve" || c.id === "liq" || c.id === "price" ? "num" : c.id === "dex" ? "dex-pop-dexcell" : undefined}
-              >
-                <span className={`dex-skel ${c.id === "pool" || c.id === "pair" ? "is-lg" : "is-md"}`} />
+              <td key={c.id} className={numCols.has(c.id) ? "num" : c.id === "dex" ? "dex-pop-dexcell" : undefined}>
+                <span className={`dex-skel ${c.id === "pool" || c.id === "pair" ? "is-lg" : c.id === "dex" ? "is-sm" : "is-md"}`} />
               </td>
             ))}
           </tr>
         ))}
       </tbody>
     </table>
-  );
-}
-
-function DexReloadGlyph() {
-  return (
-    <svg width="10" height="10" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
-      <path d="M13.5 8a5.5 5.5 0 1 1-1.36-3.6l-1.14.3A4.2 4.2 0 1 0 12.2 9h1.3A5.5 5.5 0 0 1 13.5 8zm.5-5v3.2h-3.2l1.16-1.16A6.5 6.5 0 1 0 14.7 9h-1.32A5.2 5.2 0 1 1 11.4 3.7L14 2.2V3z" />
-    </svg>
-  );
-}
-
-function DexCellReloadBtn({ onClick, title }: { onClick: () => void; title: string }) {
-  return (
-    <button
-      type="button"
-      className="dex-cell-reload"
-      title={title}
-      aria-label={title}
-      onClick={(event) => {
-        event.preventDefault();
-        event.stopPropagation();
-        onClick();
-      }}
-    >
-      <DexReloadGlyph />
-    </button>
   );
 }
 
@@ -1476,8 +1521,8 @@ export const DexPoolsCell = memo(function DexPoolsCell({
     modalBody = (
       <div className="dex-modal-dexpane">
         <div className="dex-sim-bar dex-sim-bar-placeholder" aria-hidden="true" />
-        <div className="dex-pop-body">
-          <DexPoolTableSkeleton />
+        <div className="dex-pop-body is-fill">
+          <DexPoolTableSkeleton fill />
         </div>
       </div>
     );
@@ -1495,7 +1540,7 @@ export const DexPoolsCell = memo(function DexPoolsCell({
           <button
             type="button"
             className="btn-ghost"
-            onClick={() => lookup?.refresh({ chain: activeTab.chain, contract: activeTab.contract, hintUsd })}
+            onClick={() => lookup?.refresh({ chain: activeTab.chain, contract: activeTab.contract, hintUsd }, { detail: true })}
           >
             coba lagi
           </button>
@@ -1503,7 +1548,18 @@ export const DexPoolsCell = memo(function DexPoolsCell({
       </div>
     );
   } else if (activeState.kind === "ok") {
-    modalBody = (
+    // Modal selalu butuh data lengkap: kalau yang ada baru hasil jalur cepat (tabel), tampilkan skeleton
+    // sampai job detail selesai — jangan tampilkan tabel tanpa kolom exec/impact/CoW.
+    const needFull = activeState.result.lite === true;
+    modalBody = needFull ? (
+      <div className="dex-modal-dexpane">
+        <div className="dex-sim-bar dex-sim-bar-placeholder" aria-hidden="true" />
+        <div className="dex-pop-body is-fill">
+          <DexPoolTableSkeleton fill />
+        </div>
+        <div className="muted dex-pop-empty">Mengambil data lengkap (quote, impact, CoW)…</div>
+      </div>
+    ) : (
       <DexTooltip
         key={contractDedupeKey(activeTab.chain, activeTab.contract)}
         result={activeState.result}
@@ -1536,7 +1592,6 @@ export const DexPoolsCell = memo(function DexPoolsCell({
     box(
       <span className={`dex-cell-wrap${opts?.stuck ? " is-stuck" : ""}${opts?.error ? " is-error" : ""}`}>
         {node}
-        {target ? <DexCellReloadBtn onClick={reloadThis} title="Reload DEX pool koin ini" /> : null}
       </span>,
     );
 
@@ -1590,9 +1645,10 @@ export const DexPoolsCell = memo(function DexPoolsCell({
     }
   }
 
+  const pillDexes = result ? pickPillDexes(result.dexes, result.bestDex) : { shown: [] as DexId[], hidden: 0, hiddenLabels: [] as string[] };
   const pillInner = showLogos && result ? (
     <span className="dex-pill">
-      {result.dexes.map((dex) => {
+      {pillDexes.shown.map((dex) => {
         const label = DEX_LABELS[dex];
         const ver = DEX_VER[dex];
         return (
@@ -1607,6 +1663,15 @@ export const DexPoolsCell = memo(function DexPoolsCell({
           </span>
         );
       })}
+      {pillDexes.hidden > 0 ? (
+        <span
+          className="dex-pill-more dex-pill-item"
+          title={`${pillDexes.hidden} DEX lain: ${pillDexes.hiddenLabels.join(", ")}`}
+          aria-label={`${pillDexes.hidden} DEX lain`}
+        >
+          +{pillDexes.hidden}
+        </span>
+      ) : null}
       {result.cow && !result.cow.ok ? (
         <span className="dex-pill-item dex-cow is-off" title="CoW (quote gagal)" aria-label="CoW (quote gagal)">
           <DexLogo dex="cow" />

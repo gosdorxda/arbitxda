@@ -130,6 +130,11 @@ export type DexPoolsResult = {
   warnings: string[];
   /** true jika hop / PumpSwap / scan event masih dilanjutkan di latar belakang. */
   partial?: boolean;
+  /**
+   * true = hasil jalur cepat (tabel): probe pool + harga mid saja, tanpa quote eksekusi / hop / CoW.
+   * Modal memakai detail penuh; jangan anggap `lite` sama dengan data lengkap.
+   */
+  lite?: boolean;
 };
 
 /** Timing satu sumber di /api/dex-pools (untuk log server + panel UI). */

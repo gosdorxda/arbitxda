@@ -74,6 +74,8 @@ const pools = new Map<string, Endpoint[]>();
 const rr = new Map<string, number>();
 const discoveryPauseUntil = new Map<string, number>();
 const discoveryHits = new Map<string, number>();
+/** Provider yang sama sekali tidak mengizinkan eth_getLogs (403/-32002): dimatikan sampai restart. */
+const discoveryUnsupported = new Set<string>();
 const circuitLogged = new Set<string>();
 
 function poolFor(envName: string): Endpoint[] {
@@ -130,8 +132,15 @@ async function acquire(ep: Endpoint, priority: RpcPriority): Promise<void> {
       if (wait > 0) await sleep(wait);
       return;
     }
-    if (ep.pausedUntil > now && priority === "low") {
-      throw new RpcHttpError("RPC discovery paused", 429, true);
+    // Endpoint sedang di-pause (circuit 429). Dulu permintaan berprioritas tinggi menunggu di sini
+    // tanpa batas waktu: kalau SEMUA endpoint ter-pause, request menggantung sampai timeout-nya sendiri.
+    // Sekarang langsung gagal supaya caller bisa pindah endpoint / melaporkan error dengan cepat.
+    if (ep.pausedUntil > now) {
+      throw new RpcHttpError(
+        priority === "low" ? "RPC discovery paused" : "RPC endpoint paused setelah 429",
+        429,
+        true,
+      );
     }
     await new Promise<void>((resolve) => {
       ep.waiters.push({ priority, resolve });
@@ -144,7 +153,19 @@ function release(ep: Endpoint): void {
   wake(ep);
 }
 
-function tripEndpoint(ep: Endpoint, envName: string): void {
+/**
+ * Catat rate-limit pada satu endpoint.
+ *
+ * `soft` = rate-limit dari metode berat (eth_getLogs / discovery). Metode ini memang sering ditolak
+ * provider gratis, dan dulu satu rate-limit saja ikut mematikan endpoint untuk SEMUA eth_call selama
+ * 3 menit — itulah sebabnya kolom DEX jadi "timeout" padahal RPC sehat. Sekarang yang di-pause hanya
+ * jalur discovery.
+ */
+function tripEndpoint(ep: Endpoint, envName: string, soft = false): void {
+  if (soft) {
+    noteDiscoveryLimit(envName);
+    return;
+  }
   ep.rateHits += 1;
   if (ep.rateHits < CIRCUIT_AFTER) return;
   ep.pausedUntil = Date.now() + CIRCUIT_MS;
@@ -155,10 +176,25 @@ function tripEndpoint(ep: Endpoint, envName: string): void {
     setTimeout(() => circuitLogged.delete(key), CIRCUIT_MS);
     console.log(`[dex-pools] ${ep.label} paused ${CIRCUIT_MS / 60000}m after repeated 429`);
   }
-  void envName;
 }
 
-function noteDiscoveryLimit(envName: string): void {
+/**
+ * Discovery ditolak terus. `reason` membedakan dua sebab yang sangat berbeda:
+ * - "unsupported": provider tidak mengizinkan eth_getLogs (403 / archive / plan). Retry tidak akan pernah
+ *   berhasil, jadi dihentikan untuk sesi ini dan log tidak boleh menyebut "429".
+ * - "rate-limit": kuota habis sementara (429). Berhenti sementara, layak dicoba lagi nanti.
+ */
+function noteDiscoveryLimit(envName: string, reason: "rate-limit" | "unsupported" = "rate-limit"): void {
+  if (reason === "unsupported") {
+    // Jangan simpan di peta pause 3 menit: tandai sampai proses ini restart.
+    discoveryUnsupported.add(envName);
+    const key = `disc-off:${envName}`;
+    if (!circuitLogged.has(key)) {
+      circuitLogged.add(key);
+      console.log(`[dex-pools] ${envName} discovery dimatikan: provider menolak eth_getLogs (bukan rate limit)`);
+    }
+    return;
+  }
   const hits = (discoveryHits.get(envName) ?? 0) + 1;
   discoveryHits.set(envName, hits);
   if (hits < CIRCUIT_AFTER) return;
@@ -172,12 +208,24 @@ function noteDiscoveryLimit(envName: string): void {
   }
 }
 
+/** true jika provider RPC ini menolak eth_getLogs sama sekali (plan tidak mendukung). */
+export function isDiscoveryUnsupported(envName: string): boolean {
+  return discoveryUnsupported.has(envName);
+}
+
+/** Dipakai modul discovery saat provider menjawab 403 / "not available on your plan". */
+export function noteDiscoveryUnsupported(envName: string): void {
+  noteDiscoveryLimit(envName, "unsupported");
+}
+
 export function isDiscoveryPaused(envName: string): boolean {
+  if (discoveryUnsupported.has(envName)) return true;
   const until = discoveryPauseUntil.get(envName) ?? 0;
   return until > Date.now();
 }
 
 export function discoveryPauseRemainingMs(envName: string): number {
+  if (discoveryUnsupported.has(envName)) return Number.POSITIVE_INFINITY;
   return Math.max(0, (discoveryPauseUntil.get(envName) ?? 0) - Date.now());
 }
 
@@ -222,6 +270,15 @@ function rpcErrorFromJson(json: unknown): { message: string; retryable: boolean;
   return { message, retryable, status: retryable ? 429 : undefined };
 }
 
+/** Provider menolak metode-nya (bukan kuota habis). Chainstack memakai -32002 + HTTP 403. */
+export function isUnsupportedMethodError(error: unknown): boolean {
+  if (error instanceof RpcHttpError && error.status === 403) return true;
+  const msg = error instanceof Error ? error.message : String(error ?? "");
+  return /not available on your (current )?plan|not supported|unsupported method|method not found|-32601|-32002|archive|debug|trace requests are not available|excluded? from (the )?plan|upgrade/i.test(
+    msg,
+  );
+}
+
 export async function rpcPostJson(opts: {
   envName: string;
   body: unknown;
@@ -252,21 +309,27 @@ export async function rpcPostJson(opts: {
           if (status === 429 || status >= 500) {
             lastError = new RpcHttpError(`HTTP ${status}`, status, true);
             if (status === 429) {
-              tripEndpoint(ep, envName);
-              if (priority === "low") noteDiscoveryLimit(envName);
+              // Metode discovery (eth_getLogs) sering kena 429 di provider gratis; jangan sampai
+              // hal itu ikut mematikan jalur eth_call yang sehat.
+              tripEndpoint(ep, envName, priority === "low");
             }
             const wait = retryAfterMs ?? 400 * 2 ** attempt;
             if (attempt < RETRIES && status !== 429) await sleep(Math.min(wait, 8_000));
             break; // failover to next endpoint on 429/5xx
           }
           if (status >= 400) {
+            // 403 dari provider biasanya bukan rate limit, tapi metode tidak diizinkan oleh plan
+            // (contoh Chainstack: "Archive, Debug and Trace requests are not available on your plan"
+            // dengan kode -32002). Untuk discovery ini permanen; jangan dilaporkan sebagai 429.
+            if (status === 403 && priority === "low") {
+              noteDiscoveryLimit(envName, "unsupported");
+            }
             throw new RpcHttpError(`HTTP ${status}`, status, false);
           }
           const rpcErr = rpcErrorFromJson(json);
           if (rpcErr?.retryable) {
             lastError = new RpcHttpError(rpcErr.message, 429, true);
-            tripEndpoint(ep, envName);
-            if (priority === "low") noteDiscoveryLimit(envName);
+            tripEndpoint(ep, envName, priority === "low");
             break;
           }
           if (rpcErr) throw new RpcHttpError(`RPC: ${rpcErr.message.slice(0, 160)}`, rpcErr.status, false);
@@ -280,8 +343,7 @@ export async function rpcPostJson(opts: {
         const retryable = isRetryableRpcError(error);
         if (!retryable) throw error;
         if (error instanceof RpcHttpError && error.status === 429) {
-          tripEndpoint(ep, envName);
-          if (priority === "low") noteDiscoveryLimit(envName);
+          tripEndpoint(ep, envName, priority === "low");
           break;
         }
         if (attempt < RETRIES) {

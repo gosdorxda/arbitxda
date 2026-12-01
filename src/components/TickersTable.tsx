@@ -207,7 +207,12 @@ function countActiveFilters(filters: TableFilters): number {
   );
 }
 
-const PAGE_SIZE_OPTIONS = [50, 100, 250, 500] as const;
+/**
+ * Default 25 baris: tiap baris = 1 token yang memicu probe DEX (beberapa request RPC).
+ * 50 baris default membuat request per buka halaman dua kali lipat.
+ */
+const PAGE_SIZE_OPTIONS = [25, 50, 100, 250, 500] as const;
+const DEFAULT_PAGE_SIZE = 25;
 const ALL_PAGE_SIZE = Number.MAX_SAFE_INTEGER;
 
 const STATUS_TONE_CLASS: Record<MarketStatusTone, string> = {
@@ -927,7 +932,7 @@ export function TickersTable({
       });
     },
     initialState: {
-      pagination: { pageIndex: 0, pageSize: 50 },
+      pagination: { pageIndex: 0, pageSize: DEFAULT_PAGE_SIZE },
     },
     meta: {
       openOrderBook: onOpenOrderBook,

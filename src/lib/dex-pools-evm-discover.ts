@@ -11,7 +11,10 @@ import type { DexId } from "./dex-pools-types";
 import {
   discoveryPauseRemainingMs,
   isDiscoveryPaused,
+  isDiscoveryUnsupported,
   isRetryableRpcError,
+  isUnsupportedMethodError,
+  noteDiscoveryUnsupported,
   rpcCall,
   type RpcPriority,
 } from "./rpc-endpoints";
@@ -274,8 +277,9 @@ export async function discoverEvmPools(opts: {
   try {
     const cached = await loadCache(opts.chain, tokenLc);
     if (isDiscoveryPaused(opts.envName)) {
-      const mins = Math.max(1, Math.ceil(discoveryPauseRemainingMs(opts.envName) / 60_000));
-      const warning = `discover=429 paused ${mins}m`;
+      const warning = isDiscoveryUnsupported(opts.envName)
+        ? "discover=off (provider RPC tidak mengizinkan eth_getLogs)"
+        : `discover=429 paused ${Math.max(1, Math.ceil(discoveryPauseRemainingMs(opts.envName) / 60_000))}m`;
       return cached ? resultFromCache(cached, known, warning) : emptyDiscover(warning);
     }
     const key = `${opts.chain}:${tokenLc}`;
@@ -284,6 +288,13 @@ export async function discoverEvmPools(opts: {
       job = runDiscoverScan(opts)
         .catch(async (error) => {
           const msg = error instanceof Error ? error.message : String(error);
+          // Provider menolak metodenya (403 / -32002 / archive): hentikan discovery, jangan bilang 429.
+          if (isUnsupportedMethodError(error)) {
+            noteDiscoveryUnsupported(opts.envName);
+            const stale = await loadCache(opts.chain, tokenLc);
+            const warning = "discover=off (provider RPC tidak mengizinkan eth_getLogs)";
+            return stale ? resultFromCache(stale, known, warning) : emptyDiscover(warning);
+          }
           const stale = await loadCache(opts.chain, tokenLc);
           const warning = `discover=${/429/.test(msg) ? "429 skipped" : msg.slice(0, 120)}`;
           return stale ? resultFromCache(stale, known, warning) : emptyDiscover(warning);

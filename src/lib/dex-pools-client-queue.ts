@@ -30,7 +30,19 @@ export function targetKey(chain: string, contract: string, sizeUsd: number): str
 
 export const cache = new Map<string, DexEntry>();
 export const loading = new Set<string>();
-type DexJob = { key: string; target: DexTarget; sizeUsd: number; attempt: number; detail?: boolean; fresh?: boolean; background?: boolean };
+/** Key yang sedang loading quick lalu modal minta detail: diantrikan lagi setelah job selesai. */
+const pendingDetail = new Set<string>();
+type DexJob = {
+  key: string;
+  target: DexTarget;
+  sizeUsd: number;
+  attempt: number;
+  detail?: boolean;
+  /** Mode tabel: probe pool + harga mid saja (tanpa quote eksekusi / CoW / hop). */
+  quick?: boolean;
+  fresh?: boolean;
+  background?: boolean;
+};
 export const queue: DexJob[] = [];
 export const queuedKeys = new Set<string>();
 export const visibleKeys = new Set<string>();
@@ -277,20 +289,42 @@ export function isFresh(entry: DexEntry | undefined, now = Date.now()): boolean 
 }
 
 /** true jika job baru masuk antrian. */
-export function enqueue(target: DexTarget, sizeUsd: number, force = false, detail = false, background = false): boolean {
+export function enqueue(
+  target: DexTarget,
+  sizeUsd: number,
+  force = false,
+  detail = false,
+  background = false,
+  quick = false,
+): boolean {
   const key = targetKey(target.chain, target.contract, sizeUsd);
   if (queuedKeys.has(key) || loading.has(key)) {
     if (detail) {
+      // Job tabel (quick) yang masih antri di-upgrade jadi detail penuh.
       const job = queue.find((item) => item.key === key);
-      if (job) job.detail = true;
+      if (job) {
+        job.detail = true;
+        job.quick = false;
+      } else if (loading.has(key)) {
+        pendingDetail.add(key);
+      }
     }
     return false;
   }
   const entry = cache.get(key);
-  const needsDetail = detail && entry?.status === "ok" && entry.result.partial;
+  // Cache quick tidak memenuhi permintaan modal, dan cache partial butuh refine.
+  const needsDetail = detail && entry?.status === "ok" && (entry.result.partial || entry.result.lite === true);
   if (!force && !needsDetail && isFresh(entry)) return false;
   if (force) cache.delete(key);
-  queue.push({ key, target, sizeUsd, attempt: 0, detail, background: background || undefined });
+  queue.push({
+    key,
+    target,
+    sizeUsd,
+    attempt: 0,
+    detail,
+    quick: detail ? false : quick,
+    background: background || undefined,
+  });
   queuedKeys.add(key);
   targetByKey.set(key, { target, sizeUsd });
   markPending(key, force);
@@ -320,14 +354,22 @@ function abortAndDrop(key: string): void {
   }
 }
 
-/** Drop client cache, abort in-flight work, and requeue with a server cache bypass (fresh=1). */
-export function reloadOne(target: DexTarget, sizeUsd: number, opts?: { pump?: boolean }): void {
+/** Drop client cache, abort in-flight work, dan requeue. `detail` = ambil data lengkap (bukan quick). */
+export function reloadOne(target: DexTarget, sizeUsd: number, opts?: { pump?: boolean; detail?: boolean }): void {
   const key = targetKey(target.chain, target.contract, sizeUsd);
   pinWantedKey(key);
   cache.delete(key);
   noRpc.delete(target.chain);
   abortAndDrop(key);
-  queue.unshift({ key, target, sizeUsd, attempt: 0, fresh: true });
+  queue.unshift({
+    key,
+    target,
+    sizeUsd,
+    attempt: 0,
+    fresh: true,
+    detail: opts?.detail === true,
+    quick: opts?.detail !== true,
+  });
   queuedKeys.add(key);
   targetByKey.set(key, { target, sizeUsd });
   markPending(key, true);
@@ -450,6 +492,14 @@ async function runJob(job: DexJob) {
     }
     if (!requeue) clearPending(job.key);
     unpinWantedKey(job.key);
+    // Modal dibuka saat job quick masih jalan: sekarang ambil detail penuh untuk key ini.
+    if (pendingDetail.delete(job.key) && isDexQueueKeyCurrent(job.key) && !queuedKeys.has(job.key) && !loading.has(job.key)) {
+      const rec = targetByKey.get(job.key);
+      if (rec) {
+        queue.unshift({ key: job.key, target: rec.target, sizeUsd: rec.sizeUsd, attempt: 0, detail: true });
+        queuedKeys.add(job.key);
+      }
+    }
     if (requeue && isDexQueueKeyCurrent(job.key) && !queuedKeys.has(job.key) && !loading.has(job.key)) {
       queue.push({ ...job, attempt: 0 });
       queuedKeys.add(job.key);
@@ -502,6 +552,7 @@ async function runJob(job: DexJob) {
         sizeUsd: job.sizeUsd,
         hintUsd: job.target.hintUsd,
         detail: job.detail === true,
+        quick: job.quick === true,
         fresh: job.fresh === true,
         background: job.background === true,
       }),
@@ -524,7 +575,7 @@ async function runJob(job: DexJob) {
       cache.set(job.key, { status: "ok", at: Date.now(), result: data.result });
       persist();
       applyTrace(data, "ok");
-      if (data.result.partial && job.detail !== true && isDexQueueKeyCurrent(job.key)) {
+      if (data.result.partial && job.detail !== true && job.quick !== true && isDexQueueKeyCurrent(job.key)) {
         setTimeout(() => {
           if (!isDexQueueKeyCurrent(job.key)) return;
           if (enqueue(job.target, job.sizeUsd, false, true, true)) pump();

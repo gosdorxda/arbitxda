@@ -499,10 +499,18 @@ function decodeAggregate3(hexRaw: string): CallResult[] {
 // ---------- HTTP dengan retry/backoff 429 ----------
 
 const RETRIES = 3;
+/** API off-chain (Balancer/CoW) tidak boleh menahan jalur deteksi: sekali coba, timeout ketat. */
+const API_ONESHOT_TIMEOUT_MS = 4_000;
 
-async function postJson(url: string, body: unknown, timeoutMs = 15_000): Promise<unknown> {
+async function postJson(
+  url: string,
+  body: unknown,
+  timeoutMs = 15_000,
+  opts: { retries?: number; oneshot?: boolean } = {},
+): Promise<unknown> {
+  const retries = opts.oneshot ? 0 : opts.retries ?? RETRIES;
   let lastError: unknown = null;
-  for (let attempt = 0; attempt <= RETRIES; attempt += 1) {
+  for (let attempt = 0; attempt <= retries; attempt += 1) {
     try {
       const res = await fetch(url, {
         method: "POST",
@@ -514,7 +522,7 @@ async function postJson(url: string, body: unknown, timeoutMs = 15_000): Promise
       if (res.status === 429 || res.status >= 500) {
         const retryAfter = Number(res.headers.get("retry-after"));
         lastError = new Error(`HTTP ${res.status}`);
-        if (attempt < RETRIES) {
+        if (attempt < retries) {
           const wait = Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter * 1000 : 600 * 2 ** attempt;
           await sleep(Math.min(wait, 8_000));
           continue;
@@ -538,7 +546,7 @@ async function postJson(url: string, body: unknown, timeoutMs = 15_000): Promise
       lastError = error;
       const msg = error instanceof Error ? error.message : String(error);
       if (/^HTTP 4\d\d/.test(msg) && !/429/.test(msg)) throw error;
-      if (attempt < RETRIES) {
+      if (attempt < retries) {
         await sleep(600 * 2 ** attempt);
         continue;
       }
@@ -562,8 +570,11 @@ async function ethCall(rpcEnv: string, to: string, data: string): Promise<string
 
 async function multicall(rpcEnv: string, cfg: ChainConfig, calls: Call[]): Promise<CallResult[]> {
   if (calls.length === 0) return [];
-  const CHUNK = 40;
-  const PARALLEL = 1;
+  // Kuota RPC gratis biasanya dihitung per HTTP request, bukan per eth_call di dalam multicall.
+  // CHUNK besar = lebih sedikit request untuk pekerjaan yang sama. 40 -> 120 memotong ~3x request.
+  // PARALLEL > 1 aman karena limiter per-endpoint tetap membatasi total in-flight (MAX_TOTAL = 2).
+  const CHUNK = 120;
+  const PARALLEL = 2;
   const chunks: Call[][] = [];
   for (let i = 0; i < calls.length; i += CHUNK) chunks.push(calls.slice(i, i + CHUNK));
   const results: CallResult[][] = new Array(chunks.length);
@@ -626,15 +637,39 @@ type BalancerApiPool = {
   dynamicData?: { totalLiquidity?: string; swapFee?: string };
 };
 
+/**
+ * Discovery pool Balancer lewat GraphQL resmi. API ini sering menggantung (bukan 429, tapi tidak
+ * menjawab sama sekali), dan dulu bisa menahan satu token sampai ~60 detik (4 percobaan x 15 detik).
+ *
+ * Aturan sekarang:
+ * - mode quick (kolom tabel) tidak memanggil Balancer sama sekali;
+ * - sekali coba, timeout 4 detik, tanpa retry;
+ * - kegagalan di-cache 5 menit supaya token berikutnya tidak ikut menunggu.
+ */
+const BALANCER_FAIL_TTL_MS = 5 * 60_000;
+let balancerDownUntil = 0;
+
 async function balancerPools(cfg: ChainConfig, contract: string): Promise<BalancerApiPool[]> {
   if (!cfg.balancerChain) return [];
+  if (Date.now() < balancerDownUntil) {
+    throw new Error("Balancer API dilewati (gagal sebelumnya, coba lagi nanti)");
+  }
   const query = `query($t:[String!]){ poolGetPools(where:{tokensIn:$t, chainIn:[${cfg.balancerChain}], protocolVersionIn:[2]}, first:8, orderBy: totalLiquidity, orderDirection: desc) { id address type poolTokens { address symbol decimals } dynamicData { totalLiquidity swapFee } } }`;
-  const json = (await postJson("https://api-v3.balancer.fi/", {
-    query,
-    variables: { t: [contract.toLowerCase()] },
-  })) as { data?: { poolGetPools?: BalancerApiPool[] }; errors?: Array<{ message?: string }> };
-  if (json?.errors?.length) throw new Error(`Balancer API: ${json.errors[0]?.message ?? "error"}`);
-  return json?.data?.poolGetPools ?? [];
+  try {
+    const json = (await postJson(
+      "https://api-v3.balancer.fi/",
+      { query, variables: { t: [contract.toLowerCase()] } },
+      API_ONESHOT_TIMEOUT_MS,
+      { oneshot: true },
+    )) as { data?: { poolGetPools?: BalancerApiPool[] }; errors?: Array<{ message?: string }> };
+    if (json?.errors?.length) throw new Error(`Balancer API: ${json.errors[0]?.message ?? "error"}`);
+    balancerDownUntil = 0;
+    return json?.data?.poolGetPools ?? [];
+  } catch (error) {
+    // Tandai API sedang tidak sehat; jangan biarkan tiap baris tabel menunggu timeout yang sama.
+    balancerDownUntil = Date.now() + BALANCER_FAIL_TTL_MS;
+    throw error;
+  }
 }
 
 async function cowQuote(
@@ -645,17 +680,22 @@ async function cowQuote(
 ): Promise<{ buyAmount: bigint } | { error: string }> {
   if (!cfg.cowNetwork) return { error: "chain tidak didukung CoW" };
   try {
-    const json = (await postJson(`https://api.cow.fi/${cfg.cowNetwork}/api/v1/quote`, {
-      sellToken: contract,
-      buyToken: buy.address,
-      from: ZERO_ADDRESS,
-      receiver: ZERO_ADDRESS,
-      kind: "sell",
-      sellAmountBeforeFee: sellAmount.toString(),
-      signingScheme: "eip712",
-      onchainOrder: false,
-      partiallyFillable: false,
-    })) as { quote?: { buyAmount?: string } };
+    const json = (await postJson(
+      `https://api.cow.fi/${cfg.cowNetwork}/api/v1/quote`,
+      {
+        sellToken: contract,
+        buyToken: buy.address,
+        from: ZERO_ADDRESS,
+        receiver: ZERO_ADDRESS,
+        kind: "sell",
+        sellAmountBeforeFee: sellAmount.toString(),
+        signingScheme: "eip712",
+        onchainOrder: false,
+        partiallyFillable: false,
+      },
+      API_ONESHOT_TIMEOUT_MS,
+      { oneshot: true },
+    )) as { quote?: { buyAmount?: string } };
     const buyAmount = json?.quote?.buyAmount;
     if (!buyAmount) return { error: "tanpa quote" };
     return { buyAmount: BigInt(buyAmount) };
@@ -684,6 +724,12 @@ type Candidate = {
 };
 
 const MAX_CURVE_POOLS_PER_BASE = 3;
+/**
+ * Mode quick (kolom tabel): berapa tier V4/Infinity yang di-probe per config.
+ * Tier dihitung dari PoolKey (fee + tickSpacing + hook), jadi tanpa indexer setiap tier = 2 eth_call.
+ * Full: BSC 5 tier UniV4 + 20 tier Infinity = 400 panggilan untuk 8 base. Quick: 2 tier/config = 32.
+ */
+const V4_QUICK_MAX_PROBES = 2;
 /** Kedalaman V4 (likuiditas aktif) dihitung untuk gerak harga ±2%. */
 const V4_DEPTH_PCT = 0.02;
 
@@ -876,6 +922,12 @@ export type DetectOptions = {
   hintUsd?: number | null;
   /** true = tunggu hop + PumpSwap/getLogs (modal). false = jalur cepat untuk sel. */
   detail?: boolean;
+  /**
+   * true = mode tabel: cukup tahu "ada pool di DEX mana" + harga mid.
+   * Melewati quote eksekusi (ronde 3), CoW, dan probe V4/Infinity berlebih.
+   * Hasilnya ditandai `lite: true` supaya modal tahu harus ambil detail penuh.
+   */
+  quick?: boolean;
   timings?: DexSourceTiming[];
 };
 
@@ -919,10 +971,13 @@ export async function detectDexPools(chainKey: string, contractRaw: string, opts
   const hopMeta = new Map<string, { symbol: string; decimals: number }>();
 
   // Balancer discovery paralel dengan ronde 1 (API off-chain, cuma discovery).
-  const balancerPromise = balancerPools(cfg, contract).catch((error) => {
-    warnings.push(error instanceof Error ? error.message : String(error));
-    return [] as BalancerApiPool[];
-  });
+  // Mode quick (kolom tabel) tidak butuh Balancer: API ini lambat dan sering menggantung.
+  const balancerPromise: Promise<BalancerApiPool[]> = opts.quick === true
+    ? Promise.resolve([] as BalancerApiPool[])
+    : balancerPools(cfg, contract).catch((error) => {
+        warnings.push(error instanceof Error ? error.message : String(error));
+        return [] as BalancerApiPool[];
+      });
 
   // ---- Ronde 1: metadata token + getPair/getPool + harga ETH ----
   const r1: Call[] = [];
@@ -953,11 +1008,20 @@ export async function detectDexPools(chainKey: string, contractRaw: string, opts
     push(`${d.id}:fee:s`, { target: d.factory, data: enc.getFee(true) });
   }
   // Uniswap V4 / PancakeSwap Infinity CL: PoolKey standar (tier + hook resmi) untuk native + base token.
+  // Mode quick (tabel) hanya probe tier normal secukupnya: hook dinamis Infinity = 15 tier tambahan yang
+  // hampir selalu tidak ada pool-nya, dan itu penyumbang panggilan RPC terbesar per baris.
+  const v4Quick = opts.quick === true;
+  // Mode quick: jatah probe tier per config (V4 dan Infinity masing-masing dibatasi).
+  const v4TierCap = v4Quick
+    ? Math.max(1, Math.floor(V4_QUICK_MAX_PROBES / Math.max(1, cfg.v4.length)))
+    : Infinity;
   const v4Bases = cfg.v4.length ? [...(cfg.native ? [cfg.native] : []), ...bases] : [];
   const v4Keys: Array<{ v4: V4Config; tier: V4Tier; base: BaseToken; key: V4Key; id: string; tag: string }> = [];
   for (const v4 of cfg.v4) {
     for (const b of v4Bases) {
-      for (const t of v4.tiers) {
+      // Mode quick: hanya tier tanpa hook (fee tetap), dibatasi per config.
+      const tiers = v4Quick ? v4.tiers.filter((t) => !t.hooks).slice(0, v4TierCap) : v4.tiers;
+      for (const t of tiers) {
         const tokenIs0 = isLower(contract, b.address);
         const hooks = t.hooks ?? ZERO_ADDRESS;
         const key: V4Key = {
@@ -1598,11 +1662,14 @@ export async function detectDexPools(chainKey: string, contractRaw: string, opts
   if (!refUsd) warnings.push("Harga referensi tidak ada; quote eksekusi dilewati");
 
   // ---- Ronde 3: quote eksekusi (size + kecil) ----
+  // Mode quick (kolom tabel) tidak butuh exec/impact: cukup ada pool + harga mid + DEX-nya.
+  // Ronde ini 2 quote per pool dan hampir selalu jadi beban terbesar kedua setelah probe V4.
+  const quick = opts.quick === true;
   const r3: Call[] = [];
   const r3Map: Array<{ cand: Candidate; small: boolean; curveUint?: boolean }> = [];
   /** Pool tanpa metode quote (Algebra tanpa quoter resmi) tidak boleh ditandai untradeable karena quote kosong. */
   const hasQuote = (c: Candidate) => !(c.kind === "algebra" && !c.router);
-  if (amountIn > BigInt(0)) {
+  if (amountIn > BigInt(0) && !quick) {
     for (const c of candidates) {
       if (c.info.untradeable) continue;
       for (const small of [false, true]) {
@@ -1669,7 +1736,8 @@ export async function detectDexPools(chainKey: string, contractRaw: string, opts
     const o = sizeOut.get(c);
     const so0 = smallOut.get(c);
     // Mode mid: pool baru untradeable kalau quote KECIL pun gagal (quote ukuran penuh gagal = cuma likuiditas tipis).
-    if (amountIn > BigInt(0) && hasQuote(c) && (!so0 || so0 === BigInt(0)) && (!o || o === BigInt(0))) {
+    // Mode quick tidak menjalankan quote sama sekali, jadi status untradeable tidak boleh diturunkan dari quote kosong.
+    if (!quick && amountIn > BigInt(0) && hasQuote(c) && (!so0 || so0 === BigInt(0)) && (!o || o === BigInt(0))) {
       c.info.untradeable = true;
       c.info.note = c.info.note ? `${c.info.note} · quote gagal` : "quote gagal / likuiditas kurang";
       continue;
@@ -1692,8 +1760,9 @@ export async function detectDexPools(chainKey: string, contractRaw: string, opts
   }
 
   // ---- CoW ----
+  // CoW API = request HTTP eksternal per token; mode quick (tabel) melewatinya, modal yang mengambil.
   let cow: DexCowInfo | null = null;
-  if (cfg.cowNetwork && amountIn > BigInt(0)) {
+  if (cfg.cowNetwork && amountIn > BigInt(0) && !quick) {
     const buy = tokenLc === cfg.weth.address.toLowerCase() ? cfg.bases.find((b) => b.symbol === "USDC")! : cfg.weth;
     const q = await cowQuote(cfg, contract, amountIn, buy);
     if ("buyAmount" in q) {
@@ -1706,7 +1775,7 @@ export async function detectDexPools(chainKey: string, contractRaw: string, opts
     } else {
       cow = { ok: false, buyToken: buy.symbol, execUsd: null, error: q.error };
     }
-  } else if (cfg.cowNetwork) {
+  } else if (cfg.cowNetwork && !quick) {
     cow = { ok: false, buyToken: cfg.weth.symbol, execUsd: null, error: "tanpa harga referensi" };
   }
 
@@ -1767,6 +1836,7 @@ export async function detectDexPools(chainKey: string, contractRaw: string, opts
     fetchedAt: Date.now(),
     warnings,
     partial: Boolean(disc?.partial) || (opts.detail !== true && unknownOthers.length > 0),
+    lite: quick || undefined,
   };
 }
 
@@ -2150,17 +2220,34 @@ export async function getDexPools(
   contract: string,
   opts: DetectOptions & { force?: boolean; fresh?: boolean; background?: boolean },
 ): Promise<{ result: DexPoolsResult; cached: boolean; trace: DexPoolTrace }> {
-  const key = dexCacheKey(chain, contract, opts.sizeUsd);
+  const wantQuick = opts.quick === true && opts.detail !== true;
+  // Level cache dipisah: hasil quick (tabel) tidak boleh dipakai modal, dan sebaliknya hasil detail boleh
+  // memenuhi tabel. Tanpa pemisahan, job quick yang sedang jalan akan "menelan" permintaan detail.
+  const level = wantQuick ? "q" : "d";
+  const key = `${dexCacheKey(chain, contract, opts.sizeUsd)}|${level}`;
+  const quickFallbackKey = `${dexCacheKey(chain, contract, opts.sizeUsd)}|d`;
   const now = Date.now();
   const t0 = Date.now();
   const timings: DexSourceTiming[] = opts.timings ?? [];
   if (!opts.timings) opts.timings = timings;
   const bypassCache = opts.force === true || opts.fresh === true;
-  if (bypassCache) cache.delete(key);
-  const hit = cache.get(key);
+  if (bypassCache) {
+    cache.delete(key);
+    cache.delete(quickFallbackKey);
+  }
+  const hit = cache.get(key) ?? (wantQuick ? cache.get(quickFallbackKey) : undefined);
+  /**
+   * Cache hanya memenuhi permintaan kalau level datanya cukup:
+   * - modal (detail) wajib hasil non-lite dan tidak partial;
+   * - tabel (quick) boleh pakai hasil detail yang sudah ada.
+   */
+  const hitUsable = (result: DexPoolsResult | undefined): boolean => {
+    if (!result) return false;
+    if (wantQuick) return true;
+    return !(result.partial || result.lite === true);
+  };
   if (hit && !bypassCache && now - hit.at < hit.ttl) {
-    const usable = hit.result && !(opts.detail === true && hit.result.partial);
-    if (usable && hit.result) {
+    if (hit.result && hitUsable(hit.result)) {
       const trace = buildTrace(chain, contract, hit.result, opts, Date.now() - t0, true);
       logTrace(trace);
       return { result: hit.result, cached: true, trace };
@@ -2202,7 +2289,7 @@ export async function getDexPools(
     }
     const trace = buildTrace(chain, contract, result, opts, Date.now() - t0, false);
     logTrace(trace);
-    if (result.partial && opts.detail !== true) scheduleRefine(chain, contract, opts);
+    if (result.partial && opts.detail !== true && opts.quick !== true) scheduleRefine(chain, contract, opts);
     return { result, cached: false, trace };
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);

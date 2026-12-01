@@ -1701,6 +1701,18 @@ html[data-theme="light"] .compare-contract.is-native {
   margin-left: 0;
 }
 .dex-pill-item.is-off { opacity: 0.45; }
+
+/* "+N" = DEX lain yang tidak ditampilkan; menempel di dalam pill yang sama dengan ikon. */
+.dex-pill-item.dex-pill-more {
+  border-left: 1px solid var(--border-strong);
+  padding: 1px 5px;
+  color: var(--muted);
+  font-size: 9px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  cursor: default;
+}
+.dex-badges:hover .dex-pill-item.dex-pill-more { color: var(--foreground); }
 .dex-pill-ver {
   font-size: 8px;
   font-weight: 400;
@@ -1845,6 +1857,25 @@ html[data-theme="light"] .compare-contract.is-native {
   display: flex;
   flex-direction: column;
 }
+/**
+ * Dipakai DexTooltip variant="popover" DI DALAM modal DEX.
+ * Masalah lama: .dex-pop-body di modal dipaksa `flex: 1 1 auto`, jadi kotak bergaris tetap setinggi
+ * modal walau isinya cuma 2-3 pool — garis bawahnya menggantung jauh dari baris terakhir.
+ * Sekarang kotak tabel mengikuti isi (shrink-to-fit) dan baru scroll kalau datanya melebihi area.
+ */
+.dex-modal-dexpane-embed {
+  flex: 1 1 auto;
+  min-height: 0;
+  justify-content: flex-start;
+  overflow: hidden;
+}
+.dex-pool-table-skeleton,
+table.dex-pop-table.dex-pop-table-skeleton.is-fill {
+  height: 100%;
+}
+.dex-pop-table-skeleton.is-fill tbody tr {
+  height: 1px; /* biar tinggi ekstra dibagi rata ke semua baris */
+}
 .dex-pools-modal .dex-sim-bar {
   flex-shrink: 0;
 }
@@ -1856,6 +1887,19 @@ html[data-theme="light"] .compare-contract.is-native {
   flex: 1 1 auto;
   min-height: 0;
   overflow: auto;
+}
+/**
+ * Di dalam modal, pembungkus DexTooltip (popover) TIDAK mengisi tinggi: kotak tabel ikut isi datanya
+ * supaya garis bawah tidak menggantung di tengah modal ketika pool-nya sedikit.
+ * Harus setelah aturan .dex-pools-modal .dex-pop-body di atas (specificity sama-sama 0,2,0).
+ */
+.dex-pools-modal .dex-pop-body:not(.is-fill) {
+  flex: 0 1 auto;
+  max-height: 100%;
+}
+/* Skeleton justru mengisi seluruh area supaya tidak terlihat seperti tabel kosong. */
+.dex-pools-modal .dex-pop-body.is-fill {
+  flex: 1 1 auto;
 }
 .dex-modal-dexpane > .dex-pop-empty {
   flex: 1 1 auto;
@@ -1876,6 +1920,13 @@ html[data-theme="light"] .compare-contract.is-native {
 .dex-skel.is-sm { width: 3.25rem; }
 .dex-skel.is-md { width: 5.5rem; }
 .dex-skel.is-lg { width: 8rem; }
+/* Skeleton judul kolom: bar tipis, bukan teks "DEX/Pair/Fee/…". */
+.dex-skel.is-head {
+  width: 2.75rem;
+  height: 8px;
+  opacity: 0.75;
+}
+.dex-pop-table-skeleton th { vertical-align: middle; }
 @keyframes dex-skel {
   0% { background-position: 100% 0; }
   100% { background-position: -100% 0; }
@@ -2766,35 +2817,10 @@ html[data-theme="light"] .compare-contract.is-native {
   box-shadow: 0 12px 28px rgba(0, 0, 0, 0.35);
 }
 
-/* Log fetch DEX Pools (tabel utama + Manifest) */
+/* Kolom DEX Pools di tabel: badge ringkas (maks 3 ikon + "+N"), tanpa tombol reload per baris
+   (reload sudah tersedia lewat tombol "↻ Reload DEX" di toolbar). */
 .dex-cell-obs { display: inline-flex; max-width: 100%; vertical-align: middle; align-items: center; }
 .dex-cell-wrap { display: inline-flex; align-items: center; gap: 4px; max-width: 100%; }
-.dex-cell-reload {
-  display: none;
-  flex: 0 0 auto;
-  align-items: center;
-  justify-content: center;
-  width: 16px;
-  height: 16px;
-  padding: 0;
-  border: 0;
-  border-radius: 4px;
-  background: transparent;
-  color: var(--muted);
-  cursor: pointer;
-  line-height: 0;
-}
-.dex-cell-obs:hover .dex-cell-reload,
-.dex-cell-obs:focus-within .dex-cell-reload,
-.dex-cell-wrap.is-stuck .dex-cell-reload,
-.dex-cell-wrap.is-error .dex-cell-reload {
-  display: inline-flex;
-}
-.dex-cell-reload:hover,
-.dex-cell-reload:focus-visible {
-  color: var(--foreground);
-  background: var(--panel-2);
-}
 .dex-fetch-log {
   margin: 0 0 8px;
   display: flex;
