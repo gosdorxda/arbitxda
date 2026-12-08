@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState, type Dispatch, type SetStateAction } from "react";
+import { useCallback, useEffect, useRef, useState, type Dispatch, type SetStateAction } from "react";
 import { FundingIcons } from "@/components/FundingIcons";
 import { useOrderBook } from "@/components/OrderBookModal";
 import { RelativeTime } from "@/components/RelativeTime";
@@ -10,9 +10,20 @@ import { usePersistedState } from "@/lib/persist";
 import type { PoolSummary } from "@/lib/pool-summary";
 
 export type DbColId = "exchange" | "pair" | "last" | "bidask" | "vol" | "chg" | "dw" | "orderbook" | "upd";
+
+/**
+ * Perbaikan: kolom DB yang diubah di satu koin tidak ikut ke koin lain.
+ *
+ * Setiap baris tabel (dan setiap manifest row) punya instance DexPoolsCell sendiri, jadi state-nya
+ * terpisah. Sinkronisasi "nilai sama di semua instance" dilakukan lewat event storage: browser hanya
+ * mengirim event itu ke *tab lain*, bukan ke dokumen yang menulis. Karena itu setelah menulis
+ * localStorage, component ini menyiarkan event yang sama ke jendela sendiri.
+ */
+const DB_COLUMNS_SYNC_EVENT = "arbit:db-columns-sync";
+
 export type DbColVisibility = Record<DbColId, boolean>;
 
-export const DB_COLUMNS: Array<{ id: DbColId; label: string; num?: boolean; locked?: boolean }> = [
+export const DB_COLUMNS: Array<{ id: DbColId; label: string; num?: boolean; center?: boolean; locked?: boolean }> = [
   { id: "exchange", label: "Exchange", locked: true },
   { id: "pair", label: "Pair" },
   { id: "last", label: "Harga", num: true },
@@ -20,7 +31,7 @@ export const DB_COLUMNS: Array<{ id: DbColId; label: string; num?: boolean; lock
   { id: "vol", label: "Vol 24j", num: true },
   { id: "chg", label: "24j", num: true },
   { id: "dw", label: "D/W" },
-  { id: "orderbook", label: "Orderbook" },
+  { id: "orderbook", label: "Orderbook", center: true },
   { id: "upd", label: "Update" },
 ];
 export const DB_COLUMNS_KEY = "arbit-pool-db-columns-v1";
@@ -35,6 +46,70 @@ export const DB_COLUMNS_DEFAULT: DbColVisibility = {
   orderbook: true,
   upd: true,
 };
+
+/**
+ * State kolom DB yang berlaku GLOBAL untuk semua instance (semua baris tabel & manifest).
+ *
+ * `usePersistedState` biasa tidak cukup: nilainya di-baca sekali saat mount, jadi baris yang sudah
+ * ter-mount tetap memakai salinan lama, dan perubahan dari baris lain tidak pernah sampai. Hook ini
+ * menambahkan pendengar untuk (a) event storage dari tab lain dan (b) event lokal yang disiarkan
+ * setelah menulis, sehingga semua instance ikut berubah seketika.
+ */
+export function useDbColumns(): [DbColVisibility, Dispatch<SetStateAction<DbColVisibility>>] {
+  const [columns, setColumns] = usePersistedState<DbColVisibility>(
+    DB_COLUMNS_KEY,
+    DB_COLUMNS_DEFAULT,
+    parseDbColumns,
+  );
+
+  // Sinkron dari instance/tab lain.
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const applyRaw = (raw: string | null) => {
+      if (raw == null || raw === "") return;
+      try {
+        const parsed = parseDbColumns(JSON.parse(raw));
+        if (parsed) setColumns(parsed);
+      } catch {
+        // storage rusak atau diblokir
+      }
+    };
+    const onStorage = (event: StorageEvent) => {
+      if (event.key !== null && event.key !== DB_COLUMNS_KEY) return;
+      applyRaw(event.key === null ? window.localStorage.getItem(DB_COLUMNS_KEY) : event.newValue);
+    };
+    const onLocalSync = (event: Event) => {
+      const detail = (event as CustomEvent<DbColVisibility | undefined>).detail;
+      if (detail) setColumns(detail);
+      else applyRaw(window.localStorage.getItem(DB_COLUMNS_KEY));
+    };
+    window.addEventListener("storage", onStorage);
+    window.addEventListener(DB_COLUMNS_SYNC_EVENT, onLocalSync);
+    return () => {
+      window.removeEventListener("storage", onStorage);
+      window.removeEventListener(DB_COLUMNS_SYNC_EVENT, onLocalSync);
+    };
+  }, [setColumns]);
+
+  // Siarkan perubahan ke semua instance di jendela ini.
+  const update = useCallback<Dispatch<SetStateAction<DbColVisibility>>>(
+    (action) => {
+      setColumns((prev) => {
+        const next = typeof action === "function" ? (action as (p: DbColVisibility) => DbColVisibility)(prev) : action;
+        try {
+          window.localStorage.setItem(DB_COLUMNS_KEY, JSON.stringify(next));
+          window.dispatchEvent(new CustomEvent<DbColVisibility>(DB_COLUMNS_SYNC_EVENT, { detail: next }));
+        } catch {
+          // storage penuh atau diblokir: state tetap berubah untuk instance ini
+        }
+        return next;
+      });
+    },
+    [setColumns],
+  );
+
+  return [columns, update];
+}
 
 export function parseDbColumns(raw: unknown): DbColVisibility | null {
   if (!raw || typeof raw !== "object") return null;
@@ -55,15 +130,6 @@ function summaryKey(chain: string, contract: string, symbol: string): string {
   return `${chain}|${addr}|${symbol.trim().toUpperCase()}`;
 }
 
-
-function OrderBookGlyph() {
-  return (
-    <svg width="10" height="10" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true" style={{ display: "inline", verticalAlign: "-1px" }}>
-      <path d="M3 1.5A1.5 1.5 0 0 0 1.5 3v10A1.5 1.5 0 0 0 3 14.5h10.5V13H3a.5.5 0 0 1-.5-.5V3A.5.5 0 0 1 3 2.5h10.5V1.5H3z" />
-      <path d="M5 5h6v1.1H5V5zm0 2.45h6v1.1H5v-1.1zM5 9.9h4v1.1H5V9.9z" />
-    </svg>
-  );
-}
 
 type SummaryState = { kind: "loading" } | { kind: "ok"; summary: PoolSummary } | { kind: "error"; error: string };
 
@@ -180,7 +246,7 @@ export function PoolDbSummary({
   const localBook = useOrderBook();
   const openOrderBook = openOrderBookProp ?? localBook.openOrderBook;
   const { isDisabled } = useExchangeSettings();
-  const [internalColumns, setInternalColumns] = usePersistedState<DbColVisibility>(DB_COLUMNS_KEY, DB_COLUMNS_DEFAULT, parseDbColumns);
+  const [internalColumns, setInternalColumns] = useDbColumns();
   const controlled = columnsProp != null && onColumnsChange != null;
   const columns = controlled ? columnsProp : internalColumns;
   const setColumns = controlled ? onColumnsChange : setInternalColumns;
@@ -304,7 +370,7 @@ export function PoolDbSummary({
                 {shown.map((c) => (
                   <th
                     key={c.id}
-                    className={c.num ? "num text-right" : undefined}
+                    className={c.num ? "num text-right" : c.center ? "text-center" : undefined}
                     title={c.id === "dw" ? "Deposit / Withdraw" : undefined}
                   >
                     {c.label}
@@ -378,18 +444,18 @@ export function PoolDbSummary({
                           );
                         case "orderbook":
                           return (
-                            <td key={c.id} className="num">
+                            <td key={c.id} className="num text-center">
+                              {/* Chip teks, disamakan dengan tombol Orderbook di tabel utama. */}
                               <button
                                 type="button"
                                 className="pool-db-ob"
-                                title={`Orderbook ${r.exchangeName}`}
-                                aria-label={`Orderbook ${r.exchangeName}`}
+                                title={`Buka orderbook ${r.rawSymbol} di ${r.exchangeName}`}
                                 onClick={(e) => {
                                   e.stopPropagation();
                                   void openOrderBook(r.exchange, r.rawSymbol, r.exchangeName);
                                 }}
                               >
-                                <OrderBookGlyph />
+                                Orderbook
                               </button>
                             </td>
                           );

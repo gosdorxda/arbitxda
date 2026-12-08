@@ -30,6 +30,7 @@ import { safetradeAdapter } from "./safetrade";
 import { binanceAlphaAdapter } from "./binance-alpha";
 import { cexioAdapter } from "./cexio";
 import { biconomyAdapter } from "./biconomy";
+import { whitebitAdapter } from "./whitebit";
 
 const adapters: Record<string, ExchangeAdapter> = {
   kraken: krakenAdapter,
@@ -63,6 +64,7 @@ const adapters: Record<string, ExchangeAdapter> = {
   "binance-alpha": binanceAlphaAdapter,
   cexio: cexioAdapter,
   biconomy: biconomyAdapter,
+  whitebit: whitebitAdapter,
 };
 
 export function getAdapter(id: string): ExchangeAdapter {

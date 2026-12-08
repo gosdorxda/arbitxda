@@ -55,6 +55,8 @@ const SPOT_URLS: Record<string, (base: string, quote: string, rawSymbol?: string
     `https://www.weex.com/spot/${base.toUpperCase()}-${quote.toUpperCase()}`,
   phemex: (base, quote) =>
     `https://phemex.com/spot/trade/${base.toUpperCase()}${quote.toUpperCase()}`,
+  whitebit: (base, quote) =>
+    `https://whitebit.com/trade/${base.toUpperCase()}_${quote.toUpperCase()}`,
   // Dex-Trade: nama pair case-sensitive (mis. RtimeUSDT), jadi pakai raw symbol asli.
   dextrade: (base, quote, rawSymbol) => {
     const pair = rawSymbol?.trim() || `${base.toUpperCase()}${quote.toUpperCase()}`;

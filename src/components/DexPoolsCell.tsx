@@ -26,11 +26,9 @@ import type { TokenContract } from "@/lib/types";
 import type { DexId } from "@/lib/dex-pools-types";
 import { countUntradeableRows, isSwapEligible } from "@/lib/dex-swap-types";
 import {
-  DB_COLUMNS_DEFAULT,
-  DB_COLUMNS_KEY,
-  parseDbColumns,
   PoolDbColumnPicker,
   PoolDbSummary,
+  useDbColumns,
 } from "@/components/PoolDbSummary";
 import {
   allocWantedScope,
@@ -701,6 +699,15 @@ function parseDexPopCols(raw: unknown): DexPopColVisibility | null {
 }
 
 const HIDE_UNSWAP_KEY = "arbit-pool-hide-unswappable-v1";
+/** Harus sama dengan durasi animasi keluar terlama di globals.css (drawer = 160ms). */
+const DEX_MODAL_EXIT_MS = 170;
+/**
+ * Tampilan panel DEX Pools.
+ * "drawer" = slide dari kiri (tanpa backdrop gelap penuh, tabel tetap terlihat).
+ * "modal"  = dialog tengah seperti sebelumnya.
+ * Ubah ke "modal" kalau drawer terasa kurang enak.
+ */
+const DEX_PANEL_MODE: "drawer" | "modal" = "drawer";
 
 const LIQ_ACTIVE_TIP =
   "Estimasi likuiditas aktif: nilai USD yang bisa dieksekusi untuk gerak harga ±2% dari L di tick sekarang (V2/V3/V4/Infinity). TVL bisa besar tapi likuiditas aktif kecil kalau posisi di luar range.";
@@ -793,6 +800,8 @@ export function DexTooltip({
   viewExchange = null,
   hideHead = false,
   showDbSummary,
+  hideUnswappable: hideUnswappableProp,
+  onHideUnswappableChange,
 }: {
   result: DexPoolsResult;
   hintUsd: number | null;
@@ -802,6 +811,9 @@ export function DexTooltip({
   viewExchange?: string | null;
   hideHead?: boolean;
   showDbSummary?: boolean;
+  /** Dipakai saat bar atas panel (DexPoolsCell) yang memegang state "Sembunyikan untradeable". */
+  hideUnswappable?: boolean;
+  onHideUnswappableChange?: (value: boolean) => void;
 }) {
   const includeDb = showDbSummary ?? variant === "popover";
   const bestMid = result.bestMidUsd ?? result.bestExecUsd;
@@ -817,11 +829,15 @@ export function DexTooltip({
     "usd",
     (raw) => (raw === "usd" || raw === "token" ? raw : null),
   );
-  const [hideUnswappable, setHideUnswappable] = usePersistedState(
+  const [hideUnswappableLocal, setHideUnswappableLocal] = usePersistedState(
     HIDE_UNSWAP_KEY,
     true,
     (raw) => (typeof raw === "boolean" ? raw : null),
   );
+  // Panel modal memegang state-nya sendiri (supaya bisa tampil di bar atas), /pool pakai lokal.
+  const hideUnswappable = hideUnswappableProp ?? hideUnswappableLocal;
+  const setHideUnswappable = (value: boolean) =>
+    onHideUnswappableChange ? onHideUnswappableChange(value) : setHideUnswappableLocal(value);
   const [dexCols, setDexCols] = usePersistedState<DexPopColVisibility>(
     DEX_POP_COLS_KEY,
     DEX_POP_COLS_DEFAULT,
@@ -1033,18 +1049,6 @@ export function DexTooltip({
         ) : null}
         {variant === "popover" ? (
           <>
-            <label className="dex-sim-hide">
-              <input
-                type="checkbox"
-                className="accent-foreground"
-                checked={hideUnswappable}
-                onChange={(e) => setHideUnswappable(e.target.checked)}
-              />
-              Sembunyikan untradeable
-              {hideUnswappable && hiddenCount > 0 ? (
-                <span className="pool-dex-filter-count">{hiddenCount} disembunyikan</span>
-              ) : null}
-            </label>
             <div className="pool-db-cols" ref={dexColsRef} onMouseDown={(e) => e.stopPropagation()}>
               <button
                 type="button"
@@ -1323,10 +1327,12 @@ export function DexTooltip({
             ) : null}
           </tbody>
         </table>
-        {result.pools.length === 0 && !result.cow?.ok ? <div className="muted dex-pop-empty">Tidak ada pool yang cocok.</div> : null}
-        {result.warnings.length ? <div className="muted dex-pop-empty">{result.warnings.join(" · ")}</div> : null}
-        {simData?.warnings.length ? <div className="muted dex-pop-empty">Simulasi: {simData.warnings.join(" · ")}</div> : null}
       </div>
+      {/* Peringatan fetch (mis. "Scan event pabrik dari cache") di LUAR kotak tabel supaya tidak
+          terlihat seperti isi tabel. */}
+      {result.pools.length === 0 && !result.cow?.ok ? <div className="muted dex-pop-empty">Tidak ada pool yang cocok.</div> : null}
+      {result.warnings.length ? <div className="muted dex-pop-empty">{result.warnings.join(" · ")}</div> : null}
+      {simData?.warnings.length ? <div className="muted dex-pop-empty">Simulasi: {simData.warnings.join(" · ")}</div> : null}
     </div>
   );
 }
@@ -1386,8 +1392,38 @@ export const DexPoolsCell = memo(function DexPoolsCell({
   const target = useMemo(() => tabs.find((item) => item.supported) ?? null, [tabs]);
   const wasOpen = useRef(false);
   const [open, setOpen] = useState(false);
+  /** true saat fase animasi keluar: konten tetap dirender sampai animasi selesai. */
+  const [closing, setClosing] = useState(false);
+  const closeTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const closingRef = useRef(false);
   const [tabIndex, setTabIndex] = useState(() => defaultDexTabIndex(tabs));
-  const [dbColumns, setDbColumns] = usePersistedState(DB_COLUMNS_KEY, DB_COLUMNS_DEFAULT, parseDbColumns);
+  const [dbColumns, setDbColumns] = useDbColumns();
+  const [hideUnswappable, setHideUnswappable] = usePersistedState(
+    HIDE_UNSWAP_KEY,
+    true,
+    (raw) => (typeof raw === "boolean" ? raw : null),
+  );
+
+  /**
+   * Modal DEX memakai portal + role="dialog", BUKAN <dialog> native.
+   * Karena itu animasi harus diurus sendiri: `closing` menjaga konten tetap ter-render
+   * selama animasi keluar, jadi tidak hilang mendadak (dulu hilang seketika = "jedug").
+   */
+  const close = useCallback(() => {
+    if (closingRef.current) return;
+    closingRef.current = true;
+    setClosing(true);
+    if (closeTimer.current) clearTimeout(closeTimer.current);
+    closeTimer.current = setTimeout(() => {
+      setOpen(false);
+      setClosing(false);
+      closingRef.current = false;
+    }, DEX_MODAL_EXIT_MS);
+  }, []);
+
+  useEffect(() => () => {
+    if (closeTimer.current) clearTimeout(closeTimer.current);
+  }, []);
 
   const state: DexCellState = lookup ? lookup.get(target) : { kind: "none", reason: "" };
   const activeTab = tabs[tabIndex] ?? tabs[defaultDexTabIndex(tabs)] ?? null;
@@ -1438,7 +1474,8 @@ export const DexPoolsCell = memo(function DexPoolsCell({
   useEffect(() => {
     if (!open) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setOpen(false);
+      // Escape menutup lewat `close()` supaya animasi keluar tetap jalan.
+      if (e.key === "Escape") close();
     };
     window.addEventListener("keydown", onKey);
     const html = document.documentElement;
@@ -1456,7 +1493,7 @@ export const DexPoolsCell = memo(function DexPoolsCell({
       body.style.overflow = prevBody;
       if (tickers instanceof HTMLElement) tickers.style.overflow = prevTickers ?? "";
     };
-  }, [open]);
+  }, [open, close]);
 
   const extraCount = Math.max(0, tabs.length - 1);
   const primaryOk = state.kind === "ok";
@@ -1473,6 +1510,9 @@ export const DexPoolsCell = memo(function DexPoolsCell({
     const s = lookup.get(tab);
     return s.kind === "ok" ? s.result.pools.length : null;
   });
+  // Jumlah baris untradeable pada tab aktif, untuk indikator "N disembunyikan" di bar atas panel.
+  const hiddenPanelCount =
+    activeState.kind === "ok" ? countUntradeableRows(activeState.result.pools) : 0;
 
   const selectTab = (index: number) => {
     setTabIndex(index);
@@ -1480,8 +1520,10 @@ export const DexPoolsCell = memo(function DexPoolsCell({
     if (tab?.supported) ensure?.({ chain: tab.chain, contract: tab.contract, hintUsd });
   };
 
-  const close = () => setOpen(false);
   const openModal = () => {
+    if (closeTimer.current) clearTimeout(closeTimer.current);
+    closingRef.current = false;
+    setClosing(false);
     setTabIndex(defaultDexTabIndex(tabs));
     setOpen(true);
   };
@@ -1568,6 +1610,8 @@ export const DexPoolsCell = memo(function DexPoolsCell({
         viewExchange={viewExchange}
         hideHead
         showDbSummary={false}
+        hideUnswappable={hideUnswappable}
+        onHideUnswappableChange={setHideUnswappable}
       />
     );
   } else {
@@ -1698,21 +1742,36 @@ export const DexPoolsCell = memo(function DexPoolsCell({
       </button>
       {open && typeof document !== "undefined"
         ? createPortal(
-            <div className="dex-pools-modal-backdrop" onClick={close}>
+            <div
+              className={`dex-pools-panel-backdrop is-${DEX_PANEL_MODE}${closing ? " is-closing" : ""}`}
+              onClick={close}
+            >
               <div
-                className="dex-pools-modal"
+                className={`dex-pools-panel is-${DEX_PANEL_MODE}${closing ? " is-closing" : ""}`}
                 role="dialog"
                 aria-modal="true"
                 aria-label="DEX pools"
                 onClick={(e) => e.stopPropagation()}
               >
-                <div className="dex-pools-modal-head">
+                <div className="dex-pools-panel-head">
+                  <label className="dex-pools-panel-hide">
+                    <input
+                      type="checkbox"
+                      className="accent-foreground"
+                      checked={hideUnswappable}
+                      onChange={(e) => setHideUnswappable(e.target.checked)}
+                    />
+                    Sembunyikan untradeable
+                    {hideUnswappable && hiddenPanelCount > 0 ? (
+                      <span className="pool-dex-filter-count">{hiddenPanelCount} disembunyikan</span>
+                    ) : null}
+                  </label>
                   <PoolDbColumnPicker columns={dbColumns} onChange={setDbColumns} label="Kolom DB" />
-                  <button type="button" className="dex-pools-modal-close" onClick={close} aria-label="Tutup">
+                  <button type="button" className="dex-pools-panel-close" onClick={close} aria-label="Tutup">
                     ×
                   </button>
                 </div>
-                <div className="dex-pools-modal-body">
+                <div className="dex-pools-panel-body">
                   {dbTab ? (
                     <PoolDbSummary
                       chain={dbTab.chain}
@@ -1753,9 +1812,12 @@ function formatSources(sources?: DexSourceTiming[]): string {
     .join(" · ");
 }
 
-/** Panel log fetch DEX: antrian, waktu, sumber, error. Dipakai di tabel utama dan Manifest. */
-export function DexPoolsLogPanel({ enabled }: { enabled: boolean }) {
-  const [open, setOpen] = useState(false);
+/**
+ * Tombol Log DEX + Reload DEX untuk baris filter (bukan baris tersendiri).
+ * Panel log-nya dirender terpisah lewat `DexPoolsLogPanel` di bawah filter, supaya tombol bisa
+ * sejajar dengan Filter / Min ada di / Kolom tanpa memakan baris tambahan saat tertutup.
+ */
+export function DexPoolsLogButtons({ enabled, logOpen, onToggleLog }: { enabled: boolean; logOpen: boolean; onToggleLog: () => void }) {
   const [tick, setTick] = useState(0);
   useEffect(() => {
     const fn = () => setTick((v) => v + 1);
@@ -1778,12 +1840,12 @@ export function DexPoolsLogPanel({ enabled }: { enabled: boolean }) {
         ? `${last.status}${last.clientMs != null ? ` ${last.clientMs}ms` : ""}`
         : "belum ada fetch";
   return (
-    <div className="dex-fetch-log">
+    <>
       <button
         type="button"
         className="btn-ghost dex-fetch-log-btn"
-        aria-expanded={open}
-        onClick={() => setOpen((v) => !v)}
+        aria-expanded={logOpen}
+        onClick={onToggleLog}
         title="Log fetch DEX Pools"
       >
         Log DEX
@@ -1801,6 +1863,26 @@ export function DexPoolsLogPanel({ enabled }: { enabled: boolean }) {
           ↻ Reload DEX
         </button>
       ) : null}
+    </>
+  );
+}
+
+/** Isi panel log DEX (dirender di bawah baris filter saat tombol Log DEX aktif). */
+export function DexPoolsLogPanel({ enabled, open }: { enabled: boolean; open: boolean }) {
+  const [tick, setTick] = useState(0);
+  useEffect(() => {
+    const fn = () => setTick((v) => v + 1);
+    listeners.add(fn);
+    return () => {
+      listeners.delete(fn);
+    };
+  }, []);
+  if (!enabled || !open) return null;
+  void tick;
+  const logs = getDexFetchLogs();
+  const q = getDexQueueSnapshot();
+  return (
+    <div className="dex-fetch-log is-panel-only">
       {open ? (
         <div className="dex-fetch-log-panel" role="log" aria-label="Log fetch DEX Pools">
           <div className="dex-fetch-log-head muted">

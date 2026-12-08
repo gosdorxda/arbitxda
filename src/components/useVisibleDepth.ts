@@ -103,6 +103,12 @@ type DepthRow = { exchange: string; raw_symbol: string };
 
 export type UseVisibleDepthOptions = {
   page?: number;
+  /**
+   * false = ambil depth sekali per pair lalu berhenti (tanpa refresh berkala).
+   * Dipakai tabel utama supaya tidak membebani CEX dengan request ulang setiap menit.
+   * Default true agar halaman lain tetap menyegarkan data secara berkala.
+   */
+  autoRefresh?: boolean;
 };
 
 function emptyProgress(page?: number): DepthProgress {
@@ -128,6 +134,7 @@ export function useVisibleDepth(rows: DepthRow[], enabled: boolean, options?: Us
   const [retryNonce, setRetryNonce] = useState(0);
   const [sweepNonce, setSweepNonce] = useState(0);
   const page = options?.page;
+  const autoRefresh = options?.autoRefresh !== false;
 
   const fingerprint = useMemo(
     () => (enabled ? rows.map((row) => pairKey(row.exchange, row.raw_symbol)).join("\n") : ""),
@@ -157,6 +164,8 @@ export function useVisibleDepth(rows: DepthRow[], enabled: boolean, options?: Us
         continue;
       }
       if (phase === "fresh") continue;
+      // Mode sekali-fetch: data yang masih tersimpan (walau sudah "stale") dipakai terus.
+      if (!autoRefresh && hasUsableData(entry) && phase !== "expired") continue;
       if (phase === "error" && entry.at && now - entry.at < DEPTH_ERROR_BACKOFF_MS) continue;
       needed.push(row);
     }
@@ -259,10 +268,11 @@ export function useVisibleDepth(rows: DepthRow[], enabled: boolean, options?: Us
     return () => {
       cancelled = true;
     };
-  }, [fingerprint, enabled, retryNonce, sweepNonce]);
+  }, [fingerprint, enabled, retryNonce, sweepNonce, autoRefresh]);
 
   useEffect(() => {
-    if (!enabled || !fingerprint) return;
+    // Tanpa auto refresh: cukup satu kali fetch per pair (dipicu effect di atas).
+    if (!enabled || !fingerprint || !autoRefresh) return;
     const now = Date.now();
     let soonest = Infinity;
     for (const line of fingerprint.split("\n")) {
@@ -326,7 +336,8 @@ export function useVisibleDepth(rows: DepthRow[], enabled: boolean, options?: Us
       const phase = phaseOf(entry, now);
       if (hasUsableData(entry) && phase !== "expired") {
         done += 1;
-        if (phase === "stale") staleCount += 1;
+        // Mode sekali-fetch: umur data memang bertambah dan itu faktanya, jadi jangan dihitung "stale".
+        if (phase === "stale" && autoRefresh) staleCount += 1;
         if (lastUpdated == null || entry.at > lastUpdated) lastUpdated = entry.at;
       } else if (phase === "error") {
         failed += 1;
@@ -343,7 +354,7 @@ export function useVisibleDepth(rows: DepthRow[], enabled: boolean, options?: Us
       staleCount,
       lastUpdated,
     };
-  }, [enabled, page, tick, visibleKeys]);
+  }, [enabled, page, tick, visibleKeys, autoRefresh]);
 
   const getDepth = useCallback(
     (exchange: string, rawSymbol: string): DepthView => {
@@ -356,7 +367,13 @@ export function useVisibleDepth(rows: DepthRow[], enabled: boolean, options?: Us
           return { status: "ok", bidUsd: entry.bidUsd, askUsd: entry.askUsd, at: entry.at };
         }
         if (phase === "stale") {
-          return { status: "stale", bidUsd: entry.bidUsd, askUsd: entry.askUsd, at: entry.at };
+          // Tanpa auto refresh, umur data bukan masalah: yang penting sudah pernah di-fetch.
+          return {
+            status: autoRefresh ? "stale" : "ok",
+            bidUsd: entry.bidUsd,
+            askUsd: entry.askUsd,
+            at: entry.at,
+          };
         }
         if (phase === "error") {
           if (loadingRef.current.has(key) || visibleKeys.has(key)) {
@@ -372,7 +389,7 @@ export function useVisibleDepth(rows: DepthRow[], enabled: boolean, options?: Us
       }
       return { status: "idle", bidUsd: null, askUsd: null };
     },
-    [tick, visibleKeys],
+    [tick, visibleKeys, autoRefresh],
   );
 
   const retryFailed = useCallback(() => {

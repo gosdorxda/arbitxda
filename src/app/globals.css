@@ -178,8 +178,13 @@ button:disabled {
   height: 1.85rem;
   display: flex;
   flex-direction: column;
+  /* Ruang atas-bawah: teks total tidak menempel ke garis atas sel (baris tabel 36px). */
   justify-content: center;
+  gap: 1px;
+  padding: 2px 0;
+  margin: 0 auto;
   overflow: hidden;
+  box-sizing: border-box;
 }
 .depth-bar-wrap .depth-bar-cell {
   width: 100%;
@@ -237,6 +242,55 @@ button:disabled {
   background: var(--down);
   opacity: 0.85;
 }
+/* Toast progres di pojok kanan atas (depth, dan bisa dipakai untuk proses lain). */
+.app-toast {
+  position: fixed;
+  top: 3.25rem;
+  right: 1rem;
+  z-index: 400; /* di atas tabel & panel lain */
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  max-width: min(22rem, calc(100vw - 2rem));
+  padding: 0.5rem 0.75rem;
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  background: var(--panel);
+  box-shadow: 0 8px 24px var(--sticky-shadow);
+  color: var(--foreground);
+  font-size: 12px;
+  line-height: 1.3;
+  opacity: 0;
+  transform: translateY(-6px);
+  transition: opacity 160ms ease, transform 160ms ease;
+  pointer-events: none;
+}
+.app-toast.is-visible {
+  opacity: 1;
+  transform: translateY(0);
+}
+.app-toast.is-error { border-color: var(--down); }
+.app-toast-text { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.app-toast-spinner {
+  flex: 0 0 auto;
+  width: 10px;
+  height: 10px;
+  border: 1.5px solid var(--border-strong);
+  border-top-color: var(--foreground);
+  border-radius: 50%;
+  animation: app-toast-spin 700ms linear infinite;
+}
+@keyframes app-toast-spin {
+  to { transform: rotate(360deg); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .app-toast { transition: none; }
+  .app-toast-spinner { animation: none; }
+}
+/* Panel log DEX saat tombolnya ada di baris filter: tidak perlu margin sendiri. */
+.dex-fetch-log.is-panel-only { margin: 0 0 8px; }
+.dex-fetch-log.is-panel-only .dex-fetch-log-panel { margin-top: 0; }
+
 .depth-status-bar {
   box-sizing: border-box;
   display: flex;
@@ -1761,7 +1815,41 @@ html[data-theme="light"] .compare-contract.is-native {
   font-size: 7px;
   font-weight: 700;
 }
-.dex-pools-modal-backdrop {
+/**
+ * Animasi buka/tutup modal DEX.
+ * Modal ini portal + role="dialog" (bukan <dialog> native + showModal), jadi animasi diatur manual.
+ * Sisi React menahan konten selama 140ms lewat state `closing` supaya animasi keluar sempat tampil.
+ * 140ms = DEX_MODAL_EXIT_MS di DexPoolsCell.tsx.
+ */
+@keyframes dex-modal-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+@keyframes dex-modal-out {
+  from { opacity: 1; }
+  to { opacity: 0; }
+}
+@keyframes dex-modal-panel-in {
+  from {
+    opacity: 0;
+    transform: translateY(8px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+@keyframes dex-modal-panel-out {
+  from {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: translateY(6px) scale(0.99);
+  }
+}
+.dex-pools-panel-backdrop {
   position: fixed;
   inset: 0;
   z-index: 300;
@@ -1770,8 +1858,13 @@ html[data-theme="light"] .compare-contract.is-native {
   justify-content: center;
   padding: 1rem;
   background: var(--overlay);
+  animation: dex-modal-in 160ms ease-out;
 }
-.dex-pools-modal {
+.dex-pools-panel-backdrop.is-closing {
+  animation: dex-modal-out 140ms ease-in forwards;
+  pointer-events: none;
+}
+.dex-pools-panel {
   display: flex;
   flex-direction: column;
   flex-shrink: 0;
@@ -1787,24 +1880,96 @@ html[data-theme="light"] .compare-contract.is-native {
   font-family: var(--font-ui);
   font-size: 11.5px;
   line-height: 1.4;
+  animation: dex-modal-panel-in 200ms cubic-bezier(0.16, 1, 0.3, 1);
 }
-.dex-pools-modal-head {
+.dex-pools-panel.is-closing {
+  animation: dex-modal-panel-out 140ms ease-in forwards;
+}
+
+/* ---------- Mode drawer: slide dari kiri ---------- */
+@keyframes dex-drawer-in {
+  from { transform: translateX(-100%); }
+  to { transform: translateX(0); }
+}
+@keyframes dex-drawer-out {
+  from { transform: translateX(0); }
+  to { transform: translateX(-100%); }
+}
+@keyframes dex-scrim-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+@keyframes dex-scrim-out {
+  from { opacity: 1; }
+  to { opacity: 0; }
+}
+/* Drawer: menempel di sisi kiri, setinggi layar, tabel di belakang tetap terlihat (scrim tipis). */
+.dex-pools-panel-backdrop.is-drawer {
+  align-items: stretch;
+  justify-content: flex-start;
+  padding: 0;
+  background: color-mix(in srgb, var(--overlay) 45%, transparent);
+  animation: dex-scrim-in 160ms ease-out;
+}
+.dex-pools-panel-backdrop.is-drawer.is-closing {
+  animation: dex-scrim-out 140ms ease-in forwards;
+}
+.dex-pools-panel.is-drawer {
+  width: min(920px, 96vw);
+  height: 100dvh;
+  max-height: 100dvh;
+  border-radius: 0 12px 12px 0;
+  border-left: none;
+  box-shadow: 12px 0 32px var(--sticky-shadow);
+  animation: dex-drawer-in 240ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+.dex-pools-panel.is-drawer.is-closing {
+  animation: dex-drawer-out 160ms cubic-bezier(0.4, 0, 1, 1) forwards;
+}
+/* Hormati preferensi sistem: tanpa animasi, tetap langsung tampil. */
+@media (prefers-reduced-motion: reduce) {
+  .dex-pools-panel-backdrop,
+  .dex-pools-panel,
+  .dex-pools-panel-backdrop.is-closing,
+  .dex-pools-panel.is-closing,
+  .dex-pools-panel-backdrop.is-drawer,
+  .dex-pools-panel-backdrop.is-drawer.is-closing,
+  .dex-pools-panel.is-drawer,
+  .dex-pools-panel.is-drawer.is-closing {
+    animation: none;
+  }
+}
+.dex-pools-panel-head {
   flex-shrink: 0;
   display: flex;
   align-items: center;
+  /* Checkbox di kiri, lalu Kolom DB + tutup ke kanan. */
   justify-content: flex-end;
   gap: 4px;
   padding: 6px 10px 4px;
 }
-.dex-pools-modal-head .pool-db-cols {
+/* "Sembunyikan untradeable" di bar atas panel, sejajar Kolom DB tetapi di sisi kiri. */
+.dex-pools-panel-hide {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-right: auto;
+  color: var(--muted);
+  font-size: 11px;
+  cursor: pointer;
+  user-select: none;
+}
+.dex-pools-panel-hide:hover { color: var(--foreground); }
+.dex-pools-panel-hide input { accent-color: var(--foreground); }
+.dex-pools-panel-head .pool-db-cols {
   margin-left: 0;
 }
-.dex-pools-modal-head .pool-db-cols-btn {
+.dex-pools-panel-head .pool-db-cols-btn {
   height: 1.75rem;
   padding: 0 10px;
   font-size: 11px;
 }
-.dex-pools-modal-close {
+.dex-pools-panel-close {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -1819,13 +1984,13 @@ html[data-theme="light"] .compare-contract.is-native {
   line-height: 1;
   cursor: pointer;
 }
-.dex-pools-modal-close:hover,
-.dex-pools-modal-close:focus-visible {
+.dex-pools-panel-close:hover,
+.dex-pools-panel-close:focus-visible {
   color: var(--foreground);
   background: var(--hover);
   outline: none;
 }
-.dex-pools-modal-body {
+.dex-pools-panel-body {
   flex: 1 1 auto;
   min-height: 0;
   display: flex;
@@ -1833,7 +1998,7 @@ html[data-theme="light"] .compare-contract.is-native {
   overflow: hidden;
   padding: 4px 16px 16px;
 }
-.dex-pools-modal .dex-pop-db {
+.dex-pools-panel .dex-pop-db {
   flex: 0 0 auto;
   min-height: 0;
   max-height: 16rem;
@@ -1841,11 +2006,11 @@ html[data-theme="light"] .compare-contract.is-native {
   border-color: var(--border-strong);
   border-radius: 6px;
 }
-.dex-pools-modal .dex-pop-db .pool-db {
+.dex-pools-panel .dex-pop-db .pool-db {
   padding: 0;
   border-top: none;
 }
-.dex-pools-modal .dex-chain-tabs {
+.dex-pools-panel .dex-chain-tabs {
   flex-shrink: 0;
   justify-content: center;
   gap: 8px;
@@ -1876,14 +2041,14 @@ table.dex-pop-table.dex-pop-table-skeleton.is-fill {
 .dex-pop-table-skeleton.is-fill tbody tr {
   height: 1px; /* biar tinggi ekstra dibagi rata ke semua baris */
 }
-.dex-pools-modal .dex-sim-bar {
+.dex-pools-panel .dex-sim-bar {
   flex-shrink: 0;
 }
 .dex-sim-bar-placeholder {
   min-height: 2.5rem;
   pointer-events: none;
 }
-.dex-pools-modal .dex-pop-body {
+.dex-pools-panel .dex-pop-body {
   flex: 1 1 auto;
   min-height: 0;
   overflow: auto;
@@ -1891,14 +2056,14 @@ table.dex-pop-table.dex-pop-table-skeleton.is-fill {
 /**
  * Di dalam modal, pembungkus DexTooltip (popover) TIDAK mengisi tinggi: kotak tabel ikut isi datanya
  * supaya garis bawah tidak menggantung di tengah modal ketika pool-nya sedikit.
- * Harus setelah aturan .dex-pools-modal .dex-pop-body di atas (specificity sama-sama 0,2,0).
+ * Harus setelah aturan .dex-pools-panel .dex-pop-body di atas (specificity sama-sama 0,2,0).
  */
-.dex-pools-modal .dex-pop-body:not(.is-fill) {
+.dex-pools-panel .dex-pop-body:not(.is-fill) {
   flex: 0 1 auto;
   max-height: 100%;
 }
 /* Skeleton justru mengisi seluruh area supaya tidak terlihat seperti tabel kosong. */
-.dex-pools-modal .dex-pop-body.is-fill {
+.dex-pools-panel .dex-pop-body.is-fill {
   flex: 1 1 auto;
 }
 .dex-modal-dexpane > .dex-pop-empty {
@@ -1934,7 +2099,7 @@ table.dex-pop-table.dex-pop-table-skeleton.is-fill {
 @media (prefers-reduced-motion: reduce) {
   .dex-skel { animation: none; background: var(--panel-2); }
 }
-.dex-pools-modal .dex-chain-tab {
+.dex-pools-panel .dex-chain-tab {
   min-width: 110px;
   padding: 8px 20px;
   font-size: 13px;
@@ -1943,20 +2108,20 @@ table.dex-pop-table.dex-pop-table-skeleton.is-fill {
   border-radius: 8px;
   text-align: center;
 }
-.dex-pools-modal .dex-chain-tab.is-on {
+.dex-pools-panel .dex-chain-tab.is-on {
   color: var(--foreground);
   border-color: var(--foreground);
   background: var(--hover, var(--panel-2));
   box-shadow: inset 0 0 0 1px var(--foreground);
 }
-.dex-pools-modal .dex-chain-tab-n {
+.dex-pools-panel .dex-chain-tab-n {
   margin-left: 6px;
   font-size: 12px;
 }
-.dex-pools-modal .dex-sim-bar {
+.dex-pools-panel .dex-sim-bar {
   gap: 8px 10px;
 }
-.dex-pools-modal .dex-sim-hide {
+.dex-pools-panel .dex-sim-hide {
   margin-left: auto;
   display: inline-flex;
   align-items: center;
@@ -2459,20 +2624,22 @@ table.dex-pop-table.dex-pop-table-skeleton.is-fill {
 }
 .pool-db-tag-weak { border-color: var(--border-strong); color: var(--muted); }
 /* Tombol orderbook kompak di tabel DB, ukuran mirip tombol copy (.dex-pop-addr). */
+/* Chip Orderbook di tabel ringkasan DB: ukuran/teks sama dengan tombol Orderbook tabel utama. */
 .pool-db-ob {
   display: inline-flex;
   align-items: center;
-  justify-content: center;
+  gap: 0.125rem;
   margin: 0;
-  padding: 0 3px;
+  padding: 0.125rem 0.375rem;
   height: auto;
   min-height: 0;
   border: 1px solid var(--border);
-  border-radius: 4px;
+  border-radius: 0.25rem;
   background: var(--panel-2);
   color: var(--muted);
   font-size: 10px;
-  line-height: 1.4;
+  line-height: 1.25;
+  white-space: nowrap;
   cursor: pointer;
 }
 .pool-db-ob:hover,

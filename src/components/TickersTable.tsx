@@ -2,9 +2,9 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import { AlsoOnCell } from "@/components/AlsoOnCell";
-import { DepthCell, DepthProvider, DepthStatusBar } from "@/components/DepthBar";
+import { DepthCell, DepthProvider, DepthStatusToast } from "@/components/DepthBar";
 import { useVisibleDepth } from "@/components/useVisibleDepth";
-import { DexPoolsCell, DexPoolsLogPanel, DexPoolsProvider, pickDexContract, useDexPools, type DexTarget } from "@/components/DexPoolsCell";
+import { DexPoolsCell, DexPoolsLogButtons, DexPoolsLogPanel, DexPoolsProvider, pickDexContract, useDexPools, type DexTarget } from "@/components/DexPoolsCell";
 import { buildAlsoOnIndex, peersForRow, type TickerTableRow } from "@/lib/also-on";
 import {
   columnFilteringFeature,
@@ -54,6 +54,12 @@ function favoriteKey(exchange: string, rawSymbol: string): string {
 }
 
 const MAX_VISIBLE_CONTRACTS = 1;
+/**
+ * Gaya chip kecil di dalam sel tabel (Kontrak, Orderbook).
+ * Disimpan sebagai konstanta bersama supaya semua tombol kecil di tabel tetap sama ukurannya.
+ */
+const TABLE_CHIP_CLASS =
+  "inline-flex items-center gap-0.5 rounded border border-border bg-panel-2 px-1.5 py-0.5 text-[10px] leading-tight text-muted hover:border-border-strong hover:text-foreground";
 const COLUMN_VISIBILITY_KEY = "arbit-column-visibility";
 const TABLE_FILTERS_KEY = "arbit-table-filters";
 
@@ -343,28 +349,6 @@ function SearchIcon() {
   );
 }
 
-function CopyIcon() {
-  return (
-    <svg viewBox="0 0 16 16" width="11" height="11" aria-hidden="true" className="shrink-0">
-      <path
-        fill="currentColor"
-        d="M5.5 2.75A1.75 1.75 0 0 1 7.25 1h5A1.75 1.75 0 0 1 14 2.75v7A1.75 1.75 0 0 1 12.25 11h-.5a.75.75 0 0 1 0-1.5h.5a.25.25 0 0 0 .25-.25v-7a.25.25 0 0 0-.25-.25h-5a.25.25 0 0 0-.25.25v.5a.75.75 0 0 1-1.5 0v-.5zM1 6.75A1.75 1.75 0 0 1 2.75 5h5A1.75 1.75 0 0 1 9.5 6.75v7A1.75 1.75 0 0 1 7.75 15.5h-5A1.75 1.75 0 0 1 1 13.75v-7zM2.75 6.5a.25.25 0 0 0-.25.25v7c0 .138.112.25.25.25h5a.25.25 0 0 0 .25-.25v-7a.25.25 0 0 0-.25-.25h-5z"
-      />
-    </svg>
-  );
-}
-
-function CheckIcon() {
-  return (
-    <svg viewBox="0 0 16 16" width="11" height="11" aria-hidden="true" className="shrink-0">
-      <path
-        fill="currentColor"
-        d="M13.78 4.22a.75.75 0 0 1 0 1.06l-6.5 6.5a.75.75 0 0 1-1.06 0l-3-3a.75.75 0 0 1 1.06-1.06L6.75 10.19l5.97-5.97a.75.75 0 0 1 1.06 0z"
-      />
-    </svg>
-  );
-}
-
 function ContractCopyButton({ chain, contract }: { chain: string; contract: string }) {
   const [copied, setCopied] = useState(false);
   const copy = async () => {
@@ -376,15 +360,17 @@ function ContractCopyButton({ chain, contract }: { chain: string; contract: stri
       setCopied(false);
     }
   };
+  const label = shortChainLabel(chain);
   return (
     <button
       type="button"
-      title={contract}
+      title={copied ? `Tersalin: ${contract}` : `${contract} — klik untuk salin alamat`}
       onClick={() => void copy()}
-      className="inline-flex items-center gap-0.5 rounded border border-border bg-panel-2 px-1.5 py-0.5 text-[10px] leading-tight text-muted hover:border-border-strong hover:text-foreground"
+      // Tanpa ikon: teks rantai saja, ukuran sama dengan chip Orderbook (TABLE_CHIP_CLASS).
+      // Umpan balik salin diberikan lewat warna, bukan ikon.
+      className={`${TABLE_CHIP_CLASS} cursor-pointer${copied ? " border-border-strong text-foreground" : ""}`}
     >
-      {copied ? <CheckIcon /> : <CopyIcon />}
-      <span>{shortChainLabel(chain)}</span>
+      {label}
     </button>
   );
 }
@@ -662,7 +648,8 @@ const columns = columnHelper.columns([
         <button
           type="button"
           onClick={() => info.table.options.meta?.openOrderBook(row.exchange, row.raw_symbol)}
-          className="btn-ghost !px-2 !py-0.5 !text-[11px]"
+          className={`${TABLE_CHIP_CLASS} cursor-pointer`}
+          title={`Buka orderbook ${row.raw_symbol} di ${row.exchange}`}
         >
           Orderbook
         </button>
@@ -840,6 +827,7 @@ export function TickersTable({
     parseTableFilters,
   );
   const [columnVisibilityOpen, setColumnVisibilityOpen] = useState(false);
+  const [dexLogOpen, setDexLogOpen] = useState(false);
   const [filtersOpen, setFiltersOpen] = useState(false);
   const visibilityRef = useRef<HTMLDivElement>(null);
   const filtersRef = useRef<HTMLDivElement>(null);
@@ -961,6 +949,9 @@ export function TickersTable({
   const pageRows = table.getRowModel().rows.map((row) => row.original);
   const depthLookup = useVisibleDepth(pageRows, depthEnabled, {
     page: filteredCount === 0 ? 1 : pageIndex + 1,
+    // Tabel: depth diambil SEKALI per pair saat baris muncul. Tidak ada refresh tiap 60 detik.
+    // Tombol ↻ per sel / "coba lagi" tetap tersedia kalau user mau data baru.
+    autoRefresh: false,
   });
   const dexEnabled = table.getColumn("dexpools")?.getIsVisible() !== false;
   // Prefetch kontrak didukung pertama per baris halaman ini. Signature string
@@ -1241,6 +1232,12 @@ export function TickersTable({
                 {filteredCount} dari {tickers.length} pair
               </span>
             ) : null}
+            {/* Log DEX + Reload DEX sejajar dengan Filter / Min ada di / Kolom. */}
+            <DexPoolsLogButtons
+              enabled={dexEnabled}
+              logOpen={dexLogOpen}
+              onToggleLog={() => setDexLogOpen((v) => !v)}
+            />
           </div>
           <span className="muted hidden text-xs lg:inline">
             Klik judul kolom untuk mengurutkan. Shift+klik untuk multi-sort. Volume 0 tetap tampil.
@@ -1248,8 +1245,9 @@ export function TickersTable({
         </div>
       </div>
 
-      {depthEnabled ? <DepthStatusBar /> : null}
-      <DexPoolsLogPanel enabled={dexEnabled} />
+      {/* Toast progres depth di pojok kanan atas (menggantikan baris status penuh). */}
+      {depthEnabled ? <DepthStatusToast /> : null}
+      <DexPoolsLogPanel enabled={dexEnabled} open={dexLogOpen} />
 
       <div className="tickers-scroll min-h-0 flex-1 overflow-auto">
         <table className="tickers-table w-full border-separate border-spacing-0 text-left">

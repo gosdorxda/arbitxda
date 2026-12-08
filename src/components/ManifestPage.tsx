@@ -865,7 +865,7 @@ export function ManifestPage() {
         </p>
 
         <div className="flex flex-wrap items-center gap-2">
-          <DexPoolsLogPanel enabled={dexEnabled} />
+          <DexPoolsLogPanel enabled={dexEnabled} open />
           {depthOn ? (
             <button
               type="button"

@@ -187,6 +187,7 @@ const EXCHANGE_NAMES: Record<string, string> = {
   "binance-alpha": "Binance Alpha",
   cexio: "CEX.IO",
   biconomy: "Biconomy",
+  whitebit: "WhiteBIT",
 };
 
 function runTransaction<T>(db: DatabaseSync, fn: () => T): T {

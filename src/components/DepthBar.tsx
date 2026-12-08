@@ -1,6 +1,6 @@
 "use client";
 
-import { createContext, useContext, type ReactNode } from "react";
+import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from "react";
 import { formatRelativeId, formatUsdPrecise } from "@/lib/format";
 
 export type DepthView = {
@@ -139,39 +139,54 @@ export function DepthBar({
   );
 }
 
-export function DepthStatusBar() {
+/**
+ * Toast pojok kanan atas untuk progres depth.
+ * Status bar lama (baris penuh "Depth siap · halaman 1 · 25/25 selesai · update 1 menit lalu")
+ * memakan satu baris tinggi tabel; sekarang ringkasannya muncul sebagai toast yang hilang sendiri.
+ */
+export function DepthStatusToast() {
   const { progress } = useContext(DepthContext);
+  const [visible, setVisible] = useState(false);
+  const hideTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
 
-  const parts: string[] = [];
-  if (progress.running) {
-    parts.push("Mengambil depth");
-  } else if (progress.done > 0) {
-    parts.push("Depth siap");
-  } else if (progress.failed > 0) {
-    parts.push("Depth gagal");
-  } else {
-    parts.push("Depth belum diambil");
-  }
-  if (progress.page != null) parts.push(`halaman ${progress.page}`);
-  if (progress.total > 0) {
-    parts.push(`${progress.done.toLocaleString("id-ID")}/${progress.total.toLocaleString("id-ID")} selesai`);
-  }
-  if (progress.running || progress.queued > 0) {
-    parts.push(`${progress.queued.toLocaleString("id-ID")} antrian`);
-  }
-  if (progress.failed > 0) {
-    parts.push(`${progress.failed.toLocaleString("id-ID")} gagal`);
-  }
-  if (progress.staleCount > 0 && !progress.running) {
-    parts.push(`${progress.staleCount.toLocaleString("id-ID")} data lama`);
-  }
-  if (progress.lastUpdated != null) {
-    parts.push(`update ${formatRelativeId(new Date(progress.lastUpdated).toISOString())}`);
-  }
+  const busy = progress.running || progress.queued > 0;
+  // Teks ringkas: satu kalimat, bukan rangkaian bagian.
+  const text = busy
+    ? `Depth ${progress.done}/${progress.total}${progress.failed > 0 ? ` · ${progress.failed} gagal` : ""}`
+    : progress.failed > 0 && progress.done === 0
+      ? `Depth gagal ${progress.failed} pair`
+      : progress.done > 0
+        ? `Depth siap · ${progress.done}/${progress.total} pair`
+        : "";
 
+  useEffect(() => {
+    if (!text) {
+      setVisible(false);
+      return;
+    }
+    setVisible(true);
+    if (hideTimer.current) clearTimeout(hideTimer.current);
+    if (busy) return;
+    // Setelah selesai, toast menutup sendiri.
+    hideTimer.current = setTimeout(() => setVisible(false), 2600);
+    return () => {
+      if (hideTimer.current) clearTimeout(hideTimer.current);
+    };
+  }, [text, busy]);
+
+  useEffect(
+    () => () => {
+      if (hideTimer.current) clearTimeout(hideTimer.current);
+    },
+    [],
+  );
+
+  if (!text) return null;
+  const tone = busy ? "is-busy" : progress.failed > 0 && progress.done === 0 ? "is-error" : "is-done";
   return (
-    <div className="depth-status-bar" title={parts.join(" · ")}>
-      <p className="depth-status-text">{parts.join(" · ")}</p>
+    <div className={`app-toast ${tone}${visible ? " is-visible" : ""}`} role="status" aria-live="polite">
+      {busy ? <span className="app-toast-spinner" aria-hidden="true" /> : null}
+      <span className="app-toast-text">{text}</span>
     </div>
   );
 }
