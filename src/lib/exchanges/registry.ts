@@ -31,6 +31,11 @@ import { binanceAlphaAdapter } from "./binance-alpha";
 import { cexioAdapter } from "./cexio";
 import { biconomyAdapter } from "./biconomy";
 import { whitebitAdapter } from "./whitebit";
+import { kucoinAdapter } from "./kucoin";
+import { blynexAdapter } from "./blynex";
+import { orangexAdapter } from "./orangex";
+import { nonkycAdapter } from "./nonkyc";
+import { indodaxIdrAdapter, indodaxUsdtAdapter } from "./indodax";
 
 const adapters: Record<string, ExchangeAdapter> = {
   kraken: krakenAdapter,
@@ -65,6 +70,12 @@ const adapters: Record<string, ExchangeAdapter> = {
   cexio: cexioAdapter,
   biconomy: biconomyAdapter,
   whitebit: whitebitAdapter,
+  kucoin: kucoinAdapter,
+  blynex: blynexAdapter,
+  orangex: orangexAdapter,
+  nonkyc: nonkycAdapter,
+  "indodax-idr": indodaxIdrAdapter,
+  "indodax-usdt": indodaxUsdtAdapter,
 };
 
 export function getAdapter(id: string): ExchangeAdapter {

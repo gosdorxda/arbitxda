@@ -57,6 +57,26 @@ const SPOT_URLS: Record<string, (base: string, quote: string, rawSymbol?: string
     `https://phemex.com/spot/trade/${base.toUpperCase()}${quote.toUpperCase()}`,
   whitebit: (base, quote) =>
     `https://whitebit.com/trade/${base.toUpperCase()}_${quote.toUpperCase()}`,
+  kucoin: (base, quote) =>
+    `https://www.kucoin.com/trade/${base.toUpperCase()}-${quote.toUpperCase()}`,
+  blynex: (base, quote) =>
+    `https://blynex.com/spot/${base.toUpperCase()}_${quote.toUpperCase()}`,
+  orangex: (base, quote) =>
+    `https://www.orangex.com/spot/${base.toUpperCase()}-${quote.toUpperCase()}-SPOT`,
+  nonkyc: (base, quote) =>
+    `https://nonkyc.io/market/${base.toUpperCase()}_${quote.toUpperCase()}`,
+  // Indodax (x2 exchange): URL market pakai id tanpa underscore ("btc_idr" -> /market/btcidr);
+  // raw symbol IDR asli wajib dipakai karena quote dinormalisasi ke USDT.
+  "indodax-idr": (base, quote, rawSymbol) => {
+    const raw = rawSymbol?.trim().toLowerCase();
+    const id = raw ? raw.replace(/_/g, "") : `${base.toLowerCase()}idr`;
+    return id ? `https://indodax.com/market/${id}` : null;
+  },
+  "indodax-usdt": (base, quote, rawSymbol) => {
+    const raw = rawSymbol?.trim().toLowerCase();
+    const id = raw ? raw.replace(/_/g, "") : `${base.toLowerCase()}usdt`;
+    return id ? `https://indodax.com/market/${id}` : null;
+  },
   // Dex-Trade: nama pair case-sensitive (mis. RtimeUSDT), jadi pakai raw symbol asli.
   dextrade: (base, quote, rawSymbol) => {
     const pair = rawSymbol?.trim() || `${base.toUpperCase()}${quote.toUpperCase()}`;

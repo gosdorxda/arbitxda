@@ -45,6 +45,8 @@ export type ManifestCexGap = {
   cexPriceUsd: number;
   manifestPriceUsd: number;
   gapPct: number;
+  /** Gap eksekusi nyata: beli di ask sisi murah, jual di bid sisi mahal (kedua sisi dalam USD). Null kalau bid/ask salah satu sisi tidak ada. */
+  gapPctBidAsk: number | null;
   /** True kalau harga CEX dipasangkan lewat symbol saja (bukan mint/kontrak yang sama). */
   symbolMatchOnly: boolean;
   matchKind: ManifestMatchKind;

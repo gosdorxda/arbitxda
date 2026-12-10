@@ -11,6 +11,7 @@ import {
 } from "next/font/google";
 import { BlacklistProvider } from "@/components/BlacklistSettings";
 import { ExchangeSettingsProvider } from "@/components/ExchangeSettings";
+import { PriceModeProvider } from "@/components/PriceMode";
 import "./globals.css";
 
 const geistSans = Geist({
@@ -87,7 +88,7 @@ export default function RootLayout({ children }: LayoutProps<"/">) {
           }}
         />
       </head>
-      <body className="flex min-h-full flex-col bg-background font-sans text-foreground"><ExchangeSettingsProvider><BlacklistProvider>{children}</BlacklistProvider></ExchangeSettingsProvider></body>
+      <body className="flex min-h-full flex-col bg-background font-sans text-foreground"><PriceModeProvider><ExchangeSettingsProvider><BlacklistProvider>{children}</BlacklistProvider></ExchangeSettingsProvider></PriceModeProvider></body>
     </html>
   );
 }

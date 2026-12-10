@@ -4,6 +4,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } fro
 import { AlsoOnCell } from "@/components/AlsoOnCell";
 import { AppHeader } from "@/components/AppHeader";
 import { BanIcon, BlacklistPopoverButton, useCoinBlacklist } from "@/components/BlacklistSettings";
+import { usePriceMode } from "@/components/PriceMode";
 import { DepthBar, DepthSkeleton, DepthStatusToast, type DepthProgress } from "@/components/DepthBar";
 import { DexPoolsCell, DexPoolsLogButtons, DexPoolsLogPanel, DexPoolsProvider, useDexPools, type DexTarget } from "@/components/DexPoolsCell";
 import { FavoriteStar } from "@/components/FavoriteStar";
@@ -92,6 +93,9 @@ type DepthView = {
   item: ManifestDepthItem | null;
 };
 type DepthCacheEntry = DepthView & { at: number; ttl: number };
+
+/** Kolom tabel market dalam expand Manifest yang bisa di-sort (klik header). */
+type MarketSortKey = "last" | "usd" | "volume" | "bid" | "ask" | "spread" | "liq" | "depth";
 
 const depthCache = new Map<string, DepthCacheEntry>();
 
@@ -440,6 +444,7 @@ export function ManifestPage() {
   const [syncing, setSyncing] = useState(false);
   const { openOrderBook, orderBookModal } = useManifestOrderBook();
   const { isBlocked, ready: blacklistReady } = useCoinBlacklist();
+  const { mode: priceMode } = usePriceMode();
   const [columns, setColumns] = usePersistedState<ManifestColumns>(COLUMNS_KEY, DEFAULT_COLUMNS, parseColumns);
   const [filters, setFilters] = usePersistedState<ManifestFilters>(FILTERS_KEY, { favoritesOnly: false }, parseFilters);
   const [columnsOpen, setColumnsOpen] = useState(false);
@@ -613,8 +618,9 @@ export function ManifestPage() {
         return a.symbol.localeCompare(b.symbol);
       }
       if (sort.key === "gap") {
-        const ga = a.cexGap?.gapPct;
-        const gb = b.cexGap?.gapPct;
+        // Ikuti mode harga global: bidask = gap eksekusi nyata, last = gap harga last.
+        const ga = priceMode === "bidask" ? (a.cexGap?.gapPctBidAsk ?? a.cexGap?.gapPct) : a.cexGap?.gapPct;
+        const gb = priceMode === "bidask" ? (b.cexGap?.gapPctBidAsk ?? b.cexGap?.gapPct) : b.cexGap?.gapPct;
         if (ga == null && gb == null) return a.symbol.localeCompare(b.symbol);
         if (ga == null) return 1;
         if (gb == null) return -1;
@@ -625,7 +631,7 @@ export function ManifestPage() {
       return a.symbol.localeCompare(b.symbol);
     });
     return sorted;
-  }, [visibleTokens, search, minVolInput, sort, favorites, filters.favoritesOnly]);
+  }, [visibleTokens, search, minVolInput, sort, favorites, filters.favoritesOnly, priceMode]);
 
   const pageCount = Math.max(1, Math.ceil(filtered.length / MANIFEST_PAGE_SIZE));
   const safePage = Math.min(page, pageCount - 1);
@@ -990,6 +996,7 @@ export function ManifestPage() {
                     colSpan={colSpan}
                     favorite={favorites.has(token.baseMint)}
                     onToggleFavorite={(next) => void toggleFavorite(token, next)}
+                    priceMode={priceMode}
                   />
                 ))
               )}
@@ -1072,6 +1079,7 @@ function TokenBlock({
   colSpan,
   favorite,
   onToggleFavorite,
+  priceMode,
 }: {
   token: ManifestTokenGroup;
   open: boolean;
@@ -1083,12 +1091,74 @@ function TokenBlock({
   colSpan: number;
   favorite: boolean;
   onToggleFavorite: (next: boolean) => void;
+  /** Mode harga global: bidask = gap eksekusi nyata, last = harga last. */
+  priceMode: "bidask" | "last";
 }) {
   const gap = token.cexGap;
   const spread = bestSpreadPct(token);
   const tc = columns.token;
   const mc = columns.market;
   const { addCoin } = useCoinBlacklist();
+  // Sort kolom market: klik header = dari terbesar, klik lagi = terkecil, klik ketiga = balik default (volume).
+  const [marketSort, setMarketSort] = useState<{ key: MarketSortKey; desc: boolean } | null>(null);
+  const marketSortValue = (market: ManifestMarket, key: MarketSortKey): number | null => {
+    switch (key) {
+      case "last":
+        return market.last;
+      case "usd":
+        return market.lastUsd;
+      case "volume":
+        return market.volume24hUsd;
+      case "bid":
+        return market.bid;
+      case "ask":
+        return market.ask;
+      case "spread":
+        return market.spreadPct;
+      case "liq":
+        return market.liquidityUsd;
+      case "depth": {
+        const view = getDepth(market.tickerId);
+        const item = view.status === "ok" ? view.item : null;
+        return item && item.bidUsd != null && item.askUsd != null ? item.bidUsd + item.askUsd : null;
+      }
+    }
+  };
+  const sortedMarkets = (() => {
+    if (!marketSort) return token.markets;
+    const { key, desc } = marketSort;
+    return token.markets
+      .map((market, index) => ({ market, index, value: marketSortValue(market, key) }))
+      .sort((a, b) => {
+        if (a.value == null && b.value == null) return a.index - b.index;
+        if (a.value == null) return 1;
+        if (b.value == null) return -1;
+        return desc ? b.value - a.value : a.value - b.value;
+      })
+      .map((entry) => entry.market);
+  })();
+  const sortTh = (key: MarketSortKey, label: string, className?: string, title?: string) => {
+    const active = marketSort?.key === key;
+    return (
+      <th className={className}>
+        <button
+          type="button"
+          className="inline-flex items-center gap-0.5"
+          title={title ?? `Urutkan dari ${label} (klik lagi untuk balik arah, klik ketiga untuk urutan default volume)`}
+          onClick={() =>
+            setMarketSort((prev) => {
+              if (!prev || prev.key !== key) return { key, desc: true };
+              if (prev.desc) return { key, desc: false };
+              return null;
+            })
+          }
+        >
+          {label}
+          <span className="text-[10px] text-foreground">{active ? (marketSort?.desc ? "↓" : "↑") : ""}</span>
+        </button>
+      </th>
+    );
+  };
   const dexContracts = useMemo(() => [{ chain: "SOL", contract: token.baseMint }], [token.baseMint]);
   return (
     <>
@@ -1127,13 +1197,19 @@ function TokenBlock({
           <td className="num text-right">
             {gap ? (
               <span
-                className={colorClass(Math.abs(gap.gapPct))}
+                className={colorClass(Math.abs(priceMode === "bidask" ? (gap.gapPctBidAsk ?? gap.gapPct) : gap.gapPct))}
                 title={`Manifest ${formatUsdPrice(gap.manifestPriceUsd)} vs CEX ${formatUsdPrice(gap.cexPriceUsd)} · ${
+                  priceMode === "bidask"
+                    ? gap.gapPctBidAsk != null
+                      ? "gap eksekusi: beli di ask termurah, jual di bid termahal"
+                      : "gap eksekusi tidak bisa dihitung (bid/ask kurang), menampilkan gap last"
+                    : "gap harga last"
+                } · ${
                   gap.matchKind === "contract" ? "kontrak Solana sama (token sama)" : "cocok symbol saja; bisa token yang berbeda"
                 }`}
               >
-                {gap.gapPct >= 0 ? "+" : ""}
-                {formatPct(gap.gapPct)}
+                {(priceMode === "bidask" ? (gap.gapPctBidAsk ?? gap.gapPct) : gap.gapPct) >= 0 ? "+" : ""}
+                {formatPct(priceMode === "bidask" ? (gap.gapPctBidAsk ?? gap.gapPct) : gap.gapPct)}
                 <span className="ml-1 text-[10px] font-normal text-muted">
                   {gap.spotUrl ? (
                     <a
@@ -1178,27 +1254,29 @@ function TokenBlock({
                   <tr>
                     <th>Kontrak</th>
                     <th>Quote</th>
-                    {mc.last ? <th className="text-right">Last</th> : null}
-                    {mc.usd ? <th className="text-right">USD</th> : null}
-                    {mc.volume ? <th className="text-right">Vol 24j</th> : null}
-                    {mc.bid ? <th className="text-right">Bid</th> : null}
-                    {mc.ask ? <th className="text-right">Ask</th> : null}
-                    {mc.spread ? <th className="text-right">Spread</th> : null}
-                    {mc.liq ? <th className="text-right" title="liquidity_in_usd dari /tickers resmi (saat ini selalu 0)">Liq</th> : null}
-                    {mc.depth ? (
-                      <th className="text-left" title="Top 5 level per sisi; hover untuk ±2% dan jumlah level. Tidak di-refresh otomatis — pakai ↻ untuk fetch ulang. Market diurut dari volume 24 jam.">
-                        Depth
-                      </th>
-                    ) : null}
+                    {mc.last ? sortTh("last", "Last", "text-right") : null}
+                    {mc.usd ? sortTh("usd", "USD", "text-right") : null}
+                    {mc.volume ? sortTh("volume", "Vol 24j", "text-right") : null}
+                    {mc.bid ? sortTh("bid", "Bid", "text-right") : null}
+                    {mc.ask ? sortTh("ask", "Ask", "text-right") : null}
+                    {mc.spread ? sortTh("spread", "Spread", "text-right") : null}
+                    {mc.liq ? sortTh("liq", "Liq", "text-right", "liquidity_in_usd dari /tickers resmi (saat ini selalu 0)") : null}
+                    {mc.depth
+                      ? sortTh(
+                          "depth",
+                          "Depth",
+                          "text-left",
+                          "Top 5 level per sisi; hover untuk ±2% dan jumlah level. Tidak di-refresh otomatis — pakai ↻ untuk fetch ulang.",
+                        )
+                      : null}
                     {mc.orderbook ? <th>Orderbook</th> : null}
                     {mc.trade ? <th /> : null}
                   </tr>
                 </thead>
                 <tbody>
-                  {/* Urut mengikuti volume 24 jam (default dari manifest.ts, stabil — tidak
-                      bergeser saat depth live masuk). Market dengan book terdalam tetap
-                      terlihat dari angka di kolom Depth. */}
-                  {token.markets.map((raw) => {
+                  {/* Default: urutan volume 24 jam (stabil). Klik header kolom untuk sort
+                      (terbesar → terkecil → balik default); sort Depth memakai data live. */}
+                  {sortedMarkets.map((raw) => {
                     const { market, live } = withLiveBook(raw, getDepth(raw.tickerId));
                     const liveTitle = live ? "Live dari /orderbook resmi" : "Dari /tickers resmi (bisa telat ~1 menit)";
                     return (

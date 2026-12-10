@@ -5,6 +5,7 @@ import { AppNav } from "@/components/AppNav";
 import { GlobalSearch } from "@/components/GlobalSearch";
 import { ExchangeSettingsButton } from "@/components/ExchangeSettings";
 import { FontToggle } from "@/components/FontToggle";
+import { PriceModeToggle } from "@/components/PriceMode";
 import { ThemeToggle } from "@/components/ThemeToggle";
 
 type AppHeaderProps = {
@@ -23,6 +24,7 @@ export function AppHeader({ current, children }: AppHeaderProps) {
         <GlobalSearch />
       </div>
       <div className="ml-auto flex shrink-0 flex-wrap items-center justify-end gap-2">
+        <PriceModeToggle />
         <ExchangeSettingsButton />
         <FontToggle />
         <ThemeToggle />

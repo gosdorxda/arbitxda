@@ -1008,6 +1008,17 @@ export function buildManifestGroups(
       null;
     const refPrice = ref ? dbPeerPrice(ref) : null;
     if (priceUsd != null && priceUsd > 0 && ref && refPrice != null) {
+      // Gap eksekusi nyata (bid/ask): beli di ask termurah, jual di bid termahal, kedua sisi USD.
+      // CEX: bid/ask listing dari DB; Manifest: bid/ask USD market terpilih (fallback market mana pun yang punya).
+      const cexBidUsd = ref.bid != null && ref.bid > 0 ? ref.bid : null;
+      const cexAskUsd = ref.ask != null && ref.ask > 0 ? ref.ask : null;
+      const mfxBook = markets.find((m) => m.bidUsd != null && m.askUsd != null && m.bidUsd > 0 && m.askUsd > 0);
+      const buyAskUsd = cexAskUsd != null && mfxBook?.askUsd != null ? Math.min(cexAskUsd, mfxBook.askUsd) : null;
+      const sellBidUsd = cexBidUsd != null && mfxBook?.bidUsd != null ? Math.max(cexBidUsd, mfxBook.bidUsd) : null;
+      const gapPctBidAsk =
+        buyAskUsd != null && buyAskUsd > 0 && sellBidUsd != null
+          ? ((sellBidUsd - buyAskUsd) / buyAskUsd) * 100
+          : null;
       cexGap = {
         symbol: symbol.trim().toUpperCase(),
         exchange: ref.exchange,
@@ -1017,6 +1028,7 @@ export function buildManifestGroups(
         cexPriceUsd: refPrice,
         manifestPriceUsd: priceUsd,
         gapPct: ((priceUsd - refPrice) / refPrice) * 100,
+        gapPctBidAsk,
         symbolMatchOnly: ref.matchKind !== "contract",
         matchKind: ref.matchKind,
       };

@@ -61,6 +61,20 @@ export function gapPct(primaryLast: number | null, otherLast: number | null): nu
   return ((otherLast - primaryLast) / primaryLast) * 100;
 }
 
+/**
+ * Gap eksekusi nyata antar dua book: beli di ask termurah, jual di bid termahal.
+ * Kalau kedua book tidak overlap (ask termurah > bid termahal, normal), hasilnya
+ * negatif = tidak ada arbit eksekusi langsung. Return null kalau bid/ask tidak lengkap.
+ */
+export function gapPctBidAsk(a: { bid: number | null; ask: number | null }, b: { bid: number | null; ask: number | null }): number | null {
+  const prices = [a.bid, a.ask, b.bid, b.ask];
+  if (prices.some((p) => p == null || !Number.isFinite(p) || p <= 0)) return null;
+  const buyAsk = Math.min(a.ask ?? Infinity, b.ask ?? Infinity);
+  const sellBid = Math.max(a.bid ?? -Infinity, b.bid ?? -Infinity);
+  return ((sellBid - buyAsk) / buyAsk) * 100;
+}
+
+
 /** Satu peta per base: 1 ticker terpilih per exchange (USDT > USD), tanpa N+1 query. */
 export function buildAlsoOnIndex(
   tickers: TickerRow[],
@@ -116,14 +130,24 @@ export function buildAlsoOnIndex(
   return index;
 }
 
-export function peersForRow(index: AlsoOnIndex, row: TickerRow): AlsoOnPeer[] {
+export function peersForRow(
+  index: AlsoOnIndex,
+  row: TickerRow,
+  mode: "bidask" | "last" = "last",
+): AlsoOnPeer[] {
   const base = (row.base ?? "").trim().toUpperCase();
   const list = index.get(base);
   if (!list) return [];
   const peers: AlsoOnPeer[] = [];
   for (const peer of list) {
     if (peer.exchange === row.exchange) continue;
-    peers.push({ ...peer, gapPct: gapPct(row.last, peer.last) });
+    // Mode bidask: gap eksekusi nyata (beli di ask termurah dua book, jual di bid termahal).
+    // Mode last: perbedaan harga last (informasional, bisa menyesatkan untuk arbit).
+    const gap =
+      mode === "bidask"
+        ? gapPctBidAsk({ bid: row.bid, ask: row.ask }, { bid: peer.bid, ask: peer.ask })
+        : gapPct(row.last, peer.last);
+    peers.push({ ...peer, gapPct: gap });
   }
   peers.sort((a, b) => {
     const aAbs = a.gapPct == null ? null : Math.abs(a.gapPct);

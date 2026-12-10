@@ -2,7 +2,9 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AppHeader } from "@/components/AppHeader";
+import { BlacklistPopoverButton } from "@/components/BlacklistSettings";
 import { useExchangeSettings } from "@/components/ExchangeSettings";
+import { usePriceMode } from "@/components/PriceMode";
 import { FavoriteStar } from "@/components/FavoriteStar";
 import { FundingIcons } from "@/components/FundingIcons";
 import { useOrderBook } from "@/components/OrderBookModal";
@@ -86,6 +88,43 @@ function ExternalLinkIcon() {
         d="M6.5 3a.75.75 0 0 0 0 1.5h3.69L3.22 11.47a.75.75 0 1 0 1.06 1.06L11.25 5.56v3.69a.75.75 0 0 0 1.5 0V3.75A.75.75 0 0 0 12 3H6.5z"
       />
     </svg>
+  );
+}
+
+/**
+ * Perbandingan kontrak kedua kaki (beli vs jual):
+ * - "match": kedua kaki punya kontrak dan ada yang sama persis -> hampir pasti token sama.
+ * - "mismatch": kedua kaki punya kontrak tapi tidak ada yang sama -> kemungkinan token beda,
+ *   gap besar kemungkinan palsu (membandingkan dua aset berbeda).
+ * - "unknown": salah satu kaki tanpa data kontrak -> tidak bisa dinilai, tetap ditampilkan.
+ */
+function contractMatchState(buy: ScanLeg, sell: ScanLeg): "match" | "mismatch" | "unknown" {
+  const a = buy.contracts ?? [];
+  const b = sell.contracts ?? [];
+  if (a.length === 0 || b.length === 0) return "unknown";
+  const theirs = new Set(b.map((c) => (c.contract ?? "").trim().toLowerCase()).filter(Boolean));
+  if (theirs.size === 0) return "unknown";
+  return a.some((c) => theirs.has((c.contract ?? "").trim().toLowerCase())) ? "match" : "mismatch";
+}
+
+function ContractMatchBadge({ state }: { state: "match" | "mismatch" | "unknown" }) {
+  if (state === "unknown") return null;
+  return state === "match" ? (
+    <span
+      className="up"
+      style={{ fontSize: 10, fontWeight: 600, whiteSpace: "nowrap" }}
+      title="Kontrak kedua sisi sama persis — token sama, gap layak dicek"
+    >
+      ✓ kontrak
+    </span>
+  ) : (
+    <span
+      className="down"
+      style={{ fontSize: 10, fontWeight: 700, whiteSpace: "nowrap" }}
+      title="Kontrak kedua sisi BEDA — kemungkinan token berbeda; gap kemungkinan palsu (membandingkan aset berbeda)"
+    >
+      ✗ kontrak beda
+    </span>
   );
 }
 
@@ -357,6 +396,7 @@ function ExchangePicker({
 
 export function ScannerPage() {
   const { isDisabled } = useExchangeSettings();
+  const { mode: priceMode } = usePriceMode();
   const [settings, setSettings] = usePersistedState<ScanSettings>("arbit.scanner.settings", DEFAULT_SCAN_SETTINGS, parseSettings);
   const [exchanges, setExchanges] = useState<ExchangeLabel[]>([]);
   const [results, setResults] = useState<ScanResult[] | null>(null);
@@ -408,6 +448,13 @@ export function ScannerPage() {
     [exchanges, isDisabled],
   );
 
+  // Nama exchange untuk label di popover blacklist (format "COIN di Nama").
+  const namesById = useMemo(() => {
+    const map: Record<string, string> = {};
+    for (const item of exchanges) map[item.id] = item.name;
+    return map;
+  }, [exchanges]);
+
   const scan = useCallback(async () => {
     setScanning(true);
     setBanner(null);
@@ -419,6 +466,8 @@ export function ScannerPage() {
         cache: "no-store",
         body: JSON.stringify({
           ...settings,
+          // Mode harga pakai toggle global di header (Bid/Ask vs Last), bukan setting lokal.
+          priceMode,
           exchanges:
             settings.exchanges.length > 0
               ? settings.exchanges.filter((id) => !isDisabled(id))
@@ -445,7 +494,7 @@ export function ScannerPage() {
     } finally {
       setScanning(false);
     }
-  }, [settings, isDisabled, visibleExchanges]);
+  }, [settings, isDisabled, visibleExchanges, priceMode]);
 
   const favorited = useMemo(() => new Set(favorites.map((f) => pairKey(f.exchange, f.raw_symbol))), [favorites]);
 
@@ -571,11 +620,26 @@ export function ScannerPage() {
       return next;
     });
 
+  // Pagination gaya tabel utama: 25 coin per halaman.
+  const SCAN_PAGE_SIZE = 25;
+  const [page, setPage] = useState(0);
+  const scanPageCount = Math.max(1, Math.ceil(visibleGroups.length / SCAN_PAGE_SIZE));
+  const safeScanPage = Math.min(page, scanPageCount - 1);
+  const pageGroups = visibleGroups.slice(safeScanPage * SCAN_PAGE_SIZE, (safeScanPage + 1) * SCAN_PAGE_SIZE);
+
+  useEffect(() => {
+    setPage(0);
+  }, [search, sort, settings, results]);
+
+  useEffect(() => {
+    if (page > scanPageCount - 1) setPage(scanPageCount - 1);
+  }, [page, scanPageCount]);
+
   const toggleSort = (key: SortKey) =>
     setSort((prev) => (prev.key === key ? { key, desc: !prev.desc } : { key, desc: !(key === "base" || key === "buy" || key === "sell") }));
   const mark = (key: SortKey) => (sort.key === key ? (sort.desc ? "↓" : "↑") : "");
-  const buyLabel = settings.priceMode === "last" ? "last" : "ask";
-  const sellLabel = settings.priceMode === "last" ? "last" : "bid";
+  const buyLabel = priceMode === "last" ? "last" : "ask";
+  const sellLabel = priceMode === "last" ? "last" : "bid";
   const markFunding = settings.funding === "mark";
 
   const sortTh = (k: SortKey, children: React.ReactNode, right?: boolean) => (
@@ -612,16 +676,10 @@ export function ScannerPage() {
             background: "var(--panel)",
           }}
         >
-          <div style={fieldStyle}>
-            <span className="muted">Harga</span>
-            <Segmented
-              value={settings.priceMode}
-              options={[
-                { value: "bidask", label: "Bid/Ask" },
-                { value: "last", label: "Last" },
-              ]}
-              onChange={(v) => update("priceMode", v)}
-            />
+          <div style={fieldStyle} className="flex items-end">
+            <span className="muted" title="Atur lewat tombol Bid/Ask / Last di pojok kanan atas (berlaku ke semua halaman)">
+              Harga: {priceMode === "last" ? "last" : "bid/ask"} · ganti di header
+            </span>
           </div>
           <label style={fieldStyle}>
             <span className="muted">Gap min %</span>
@@ -677,6 +735,7 @@ export function ScannerPage() {
             Hanya favorit
           </label>
           <div style={{ display: "flex", gap: 8, marginLeft: "auto" }}>
+            <BlacklistPopoverButton exchangeNames={namesById} />
             <button type="button" className="btn-ghost" onClick={() => setSettings(DEFAULT_SCAN_SETTINGS)} disabled={scanning}>
               Reset
             </button>
@@ -759,7 +818,7 @@ export function ScannerPage() {
               </tr>
             </thead>
             <tbody>
-              {visibleGroups.map((g) => {
+              {pageGroups.map((g) => {
                 const isOpen = expanded.has(g.base);
                 const extra = g.items.length - 1;
                 const renderRow = (r: ScanResult, detail: boolean, index: number) => {
@@ -804,8 +863,9 @@ export function ScannerPage() {
                       </td>
                       <td className="whitespace-nowrap" style={cell}>
                         {detail ? (
-                          <span className="muted" style={{ paddingLeft: 18, fontSize: 12 }}>
+                          <span className="muted" style={{ paddingLeft: 18, fontSize: 12, display: "inline-flex", alignItems: "center", gap: 8 }}>
                             ↳ #{index + 1}
+                            <ContractMatchBadge state={contractMatchState(r.buy, r.sell)} />
                           </span>
                         ) : (
                           <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
@@ -813,6 +873,7 @@ export function ScannerPage() {
                               {extra > 0 ? (isOpen ? "▼" : "▶") : ""}
                             </span>
                             <span style={{ fontWeight: 700, fontSize: 15 }}>{g.base}</span>
+                            <ContractMatchBadge state={contractMatchState(r.buy, r.sell)} />
                             {extra > 0 ? (
                               <button
                                 type="button"
@@ -910,15 +971,40 @@ export function ScannerPage() {
         </div>
 
         {results ? (
-          <p className="muted mt-3 text-[13px]">
-            Menampilkan {visibleGroups.length.toLocaleString("id-ID")} dari {groups.length.toLocaleString("id-ID")} coin (
-            {results.length.toLocaleString("id-ID")} peluang)
-            {meta ? (
-              <>
-                {" "}· scan <RelativeTime value={meta.at} />
-              </>
+          <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
+            <p className="muted text-[13px]">
+              Menampilkan {visibleGroups.length.toLocaleString("id-ID")} dari {groups.length.toLocaleString("id-ID")} coin (
+              {results.length.toLocaleString("id-ID")} peluang)
+              {meta ? (
+                <>
+                  {" "}· scan <RelativeTime value={meta.at} />
+                </>
+              ) : null}
+            </p>
+            {scanPageCount > 1 ? (
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  className="btn-ghost !px-2 !py-1"
+                  disabled={safeScanPage <= 0}
+                  onClick={() => setPage((p) => Math.max(0, p - 1))}
+                >
+                  Sebelumnya
+                </button>
+                <span className="muted px-2 text-[13px] num">
+                  {safeScanPage + 1} / {scanPageCount}
+                </span>
+                <button
+                  type="button"
+                  className="btn-ghost !px-2 !py-1"
+                  disabled={safeScanPage >= scanPageCount - 1}
+                  onClick={() => setPage((p) => Math.min(scanPageCount - 1, p + 1))}
+                >
+                  Berikutnya
+                </button>
+              </div>
             ) : null}
-          </p>
+          </div>
         ) : null}
       </main>
 

@@ -9,6 +9,7 @@ import { DepthCell, DepthProvider, DepthStatusToast } from "@/components/DepthBa
 import { FavoriteStar } from "@/components/FavoriteStar";
 import { FundingIcons } from "@/components/FundingIcons";
 import { useOrderBook } from "@/components/OrderBookModal";
+import { usePriceMode } from "@/components/PriceMode";
 import { useVisibleDepth } from "@/components/useVisibleDepth";
 import { buildAlsoOnIndex, peersForRow, type TickerTableRow } from "@/lib/also-on";
 import { shortChainLabel } from "@/lib/contracts";
@@ -403,6 +404,7 @@ function FavoriteCell({
 export function FavoritesPage() {
   const { isDisabled } = useExchangeSettings();
   const { isBlocked } = useCoinBlacklist();
+  const { mode: priceMode } = usePriceMode();
   const { openOrderBook, orderBookModal } = useOrderBook();
   const [tickers, setTickers] = useState<TickerRow[]>([]);
   const [exchanges, setExchanges] = useState<ExchangeLabel[]>([]);
@@ -559,7 +561,7 @@ export function FavoritesPage() {
     const rows: TickerTableRow[] = [];
     for (const item of visibleFavorites) {
       const row = tickerByKey.get(pairKey(item.exchange, item.raw_symbol)) ?? placeholderTicker(item.exchange, item.raw_symbol);
-      const peers = peersForRow(alsoOnIndex, row);
+      const peers = peersForRow(alsoOnIndex, row, priceMode);
       const exchangeName = namesById[row.exchange] ?? row.exchange;
       if (needle) {
         const statusLabel = marketStatusMeta(row.status, row.active).label;
@@ -572,7 +574,7 @@ export function FavoritesPage() {
       rows.push({ ...row, alsoOnCount: peers.length, alsoOnPeers: peers });
     }
     return sortRows(rows, sort.key, sort.desc);
-  }, [visibleFavorites, tickerByKey, alsoOnIndex, namesById, search, sort]);
+  }, [visibleFavorites, tickerByKey, alsoOnIndex, namesById, search, sort, priceMode]);
 
   const depthLookup = useVisibleDepth(visibleRows, columnVisibility.depth);
 

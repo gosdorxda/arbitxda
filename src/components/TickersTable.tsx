@@ -35,9 +35,10 @@ import {
   parseCompactNumber,
   type MarketStatusTone,
 } from "@/lib/format";
-import { shortChainLabel } from "@/lib/contracts";
+import { shortChainLabel, contractExplorerUrl } from "@/lib/contracts";
 import { getSpotUrl } from "@/lib/exchanges/spot-urls";
 import { FavoriteStar } from "@/components/FavoriteStar";
+import { usePriceMode } from "@/components/PriceMode";
 import { FundingIcons } from "@/components/FundingIcons";
 import { usePersistedState } from "@/lib/persist";
 import type { TickerRow } from "@/lib/types";
@@ -361,17 +362,35 @@ function ContractCopyButton({ chain, contract }: { chain: string; contract: stri
     }
   };
   const label = shortChainLabel(chain);
+  const explorer = contractExplorerUrl(chain, contract);
   return (
-    <button
-      type="button"
-      title={copied ? `Tersalin: ${contract}` : `${contract} — klik untuk salin alamat`}
-      onClick={() => void copy()}
-      // Tanpa ikon: teks rantai saja, ukuran sama dengan chip Orderbook (TABLE_CHIP_CLASS).
-      // Umpan balik salin diberikan lewat warna, bukan ikon.
-      className={`${TABLE_CHIP_CLASS} cursor-pointer${copied ? " border-border-strong text-foreground" : ""}`}
-    >
-      {label}
-    </button>
+    <span className="inline-flex items-center">
+      <button
+        type="button"
+        title={copied ? `Tersalin: ${contract}` : `${contract} — klik untuk salin alamat`}
+        onClick={() => void copy()}
+        // Tanpa ikon: teks rantai saja, ukuran sama dengan chip Orderbook (TABLE_CHIP_CLASS).
+        // Umpan balik salin diberikan lewat warna, bukan ikon.
+        className={`${TABLE_CHIP_CLASS} cursor-pointer${copied ? " border-border-strong text-foreground" : ""}`}
+      >
+        {label}
+      </button>
+      {explorer ? (
+        <a
+          href={explorer}
+          target="_blank"
+          rel="noopener noreferrer"
+          title={`Buka ${label} explorer: ${contract}`}
+          className="ml-0.5 inline-flex h-4 w-4 shrink-0 items-center justify-center text-muted hover:text-foreground"
+        >
+          <svg viewBox="0 0 16 16" width="10" height="10" fill="none" stroke="currentColor" strokeWidth="1.6" aria-hidden="true">
+            <path d="M6 3H3v10h10v-3" strokeLinecap="round" />
+            <path d="M9 3h4v4" strokeLinecap="round" />
+            <path d="M13 3 7 9" strokeLinecap="round" />
+          </svg>
+        </a>
+      ) : null}
+    </span>
   );
 }
 
@@ -829,6 +848,7 @@ export function TickersTable({
   const [columnVisibilityOpen, setColumnVisibilityOpen] = useState(false);
   const [dexLogOpen, setDexLogOpen] = useState(false);
   const [filtersOpen, setFiltersOpen] = useState(false);
+  const { mode: priceMode } = usePriceMode();
   const visibilityRef = useRef<HTMLDivElement>(null);
   const filtersRef = useRef<HTMLDivElement>(null);
   const sortingRef = useRef(sorting);
@@ -867,11 +887,11 @@ export function TickersTable({
     () =>
       applyTableFilters(tickers, filters, blocked)
         .map((row) => {
-          const peers = peersForRow(alsoOnIndex, row);
+          const peers = peersForRow(alsoOnIndex, row, priceMode);
           return { ...row, alsoOnCount: peers.length, alsoOnPeers: peers };
         })
         .filter((row) => filters.minAlsoOn <= 0 || row.alsoOnCount >= filters.minAlsoOn),
-    [tickers, filters, blocked, alsoOnIndex],
+    [tickers, filters, blocked, alsoOnIndex, priceMode],
   );
   const blacklistCount = useMemo(
     () => tickers.filter((row) => blocked.has(blacklistKey(row.exchange, row.raw_symbol))).length,

@@ -128,6 +128,37 @@ export function parseContractsJson(raw: string | null | undefined): TokenContrac
   }
 }
 
+/**
+ * URL explorer untuk alamat kontrak (EVM + Solana saja, sesuai permintaan).
+ * Chain di-map lewat shortChainLabel dulu, jadi "BSC"/"BNB"/"ETH" dll. juga jalan.
+ * null = chain tidak punya explorer yang didukung (TRC20, TON, dll).
+ */
+export function contractExplorerUrl(chain: string, contract: string): string | null {
+  const address = contract.trim();
+  if (!address) return null;
+  switch (shortChainLabel(chain)) {
+    case "ERC20":
+      return `https://etherscan.io/token/${address}`;
+    case "BEP20":
+      return `https://bscscan.com/token/${address}`;
+    case "POLYGON":
+      return `https://polygonscan.com/token/${address}`;
+    case "ARB":
+      return `https://arbiscan.io/token/${address}`;
+    case "BASE":
+      return `https://basescan.org/token/${address}`;
+    case "OP":
+      return `https://optimistic.etherscan.io/token/${address}`;
+    case "AVAX":
+      return `https://snowtrace.io/token/${address}`;
+    case "SOL":
+      // Alamat Solana selalu base58; mint SPL vs program otomatis dibedakan Solscan.
+      return `https://solscan.io/token/${address}`;
+    default:
+      return null;
+  }
+}
+
 export function serializeContracts(contracts: TokenContract[] | undefined): string | null {
   if (contracts === undefined) return null;
   return JSON.stringify(contracts);
