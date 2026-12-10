@@ -922,6 +922,11 @@ export function TickersTable({
     initialState: {
       pagination: { pageIndex: 0, pageSize: DEFAULT_PAGE_SIZE },
     },
+    // Data ticker di-polling tiap beberapa detik (array baru tiap fetch). Tanpa ini,
+    // react-table me-reset pageIndex ke 0 setiap data berubah — halaman yang sedang
+    // dibuka loncat balik ke halaman 1 sendiri. Reset manual saat filter ganti tetap
+    // dijaga effect di bawah.
+    autoResetPageIndex: false,
     meta: {
       openOrderBook: onOpenOrderBook,
       isBlacklisted: (exchange, rawSymbol) => blocked.has(blacklistKey(exchange, rawSymbol)),
@@ -938,6 +943,16 @@ export function TickersTable({
   useEffect(() => {
     tableRef.current.setPageIndex(0);
   }, [filters]);
+
+  // Pengaman autoResetPageIndex: false — kalau data menyusut sampai halaman sekarang
+  // di luar jangkauan, pindah ke halaman terakhir yang valid (bukan tabel kosong).
+  useEffect(() => {
+    const t = tableRef.current;
+    const count = t.getPageCount();
+    if (count > 0 && t.state.pagination.pageIndex > count - 1) {
+      t.setPageIndex(count - 1);
+    }
+  });
 
   const filteredCount = visibleTickers.length;
   const { pageIndex, pageSize } = table.state.pagination;

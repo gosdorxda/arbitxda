@@ -223,7 +223,7 @@ export function useCoinBlacklist(): BlacklistContextValue {
   return useContext(BlacklistContext) ?? FALLBACK_CONTEXT;
 }
 
-function BanIcon({ size = 13 }: { size?: number }) {
+export function BanIcon({ size = 13 }: { size?: number }) {
   return (
     <svg viewBox="0 0 16 16" width={size} height={size} aria-hidden="true">
       <path

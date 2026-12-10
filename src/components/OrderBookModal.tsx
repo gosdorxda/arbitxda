@@ -136,7 +136,7 @@ export function useManifestOrderBook(): {
         fetchedAt: data.orderbook.fetchedAt,
         quoteSymbol: data.orderbook.quoteSymbol ?? input.quoteSymbol,
         quoteUsd: data.orderbook.quoteUsd,
-        levelCount: 20,
+        levelCount: 10,
         savedToDb: false,
       });
     } catch (error) {
@@ -232,16 +232,30 @@ function buildSide(
     fromBest === "ask"
       ? [...rows].sort((a, b) => a.price - b.price)
       : [...rows].sort((a, b) => b.price - a.price);
+  // Book Manifest kadang punya beberapa entri untuk harga yang sama; gabungkan jadi satu
+  // level supaya tidak ada key duplikat dan kumulatif benar.
+  const merged: Array<{ price: number; volume: number }> = [];
+  const byPrice = new Map<number, { price: number; volume: number }>();
+  for (const row of sorted) {
+    const price = Number(row.price) || 0;
+    const existing = byPrice.get(price);
+    if (existing) {
+      existing.volume += Number(row.volume) || 0;
+      continue;
+    }
+    const entry = { price, volume: Number(row.volume) || 0 };
+    byPrice.set(price, entry);
+    merged.push(entry);
+  }
   let cumulative = 0;
   let hasUsd = false;
-  return sorted.slice(0, levelCount).map((row) => {
-    const volume = Number(row.volume) || 0;
-    const usd = levelUsd(row.price, volume, rate);
+  return merged.slice(0, levelCount).map((row) => {
+    const usd = levelUsd(row.price, row.volume, rate);
     if (usd != null) {
       cumulative += usd;
       hasUsd = true;
     }
-    return { price: row.price, volume, usd, cumulative: hasUsd ? cumulative : null };
+    return { price: row.price, volume: row.volume, usd, cumulative: hasUsd ? cumulative : null };
   });
 }
 
@@ -273,6 +287,9 @@ export function OkxOrderBook({ book }: { book: OrderBookView }) {
   const spread = bestAsk != null && bestBid != null && mid ? ((bestAsk - bestBid) / mid) * 100 : null;
   const midUsd = mid != null ? levelUsd(mid, 1, rate) : null;
   const cols = wide ? "grid-cols-4" : "grid-cols-3";
+  // Sisi book: tinggi ±5 baris, sisa level di-scroll. Baris biasa 2rem, konversi USDT 2.5rem.
+  const rowH = convertToUsdt ? "2.5rem" : "2rem";
+  const sideScrollStyle = { maxHeight: `calc(${rowH} * 5 + 0.25rem)` } as const;
 
   return (
     <div>
@@ -283,19 +300,21 @@ export function OkxOrderBook({ book }: { book: OrderBookView }) {
         {wide ? <span className="text-right">Kumulatif</span> : null}
       </div>
       <div>
-        {asksDisplay.map((row) => (
-          <DepthRow
-            key={`a-${row.price}`}
-            row={row}
-            side="ask"
-            maxCumulative={maxCumulative}
-            wide={wide}
-            convertToUsdt={convertToUsdt}
-            quoteUsd={convertToUsdt ? rate ?? null : null}
-            quoteSymbol={quoteSymbol}
-          />
-        ))}
-        {asksDisplay.length === 0 ? <p className="muted px-2 py-3 text-center text-xs">Asks kosong</p> : null}
+        <div className="overflow-y-auto" style={sideScrollStyle}>
+          {asksDisplay.map((row, index) => (
+            <DepthRow
+              key={`a-${index}`}
+              row={row}
+              side="ask"
+              maxCumulative={maxCumulative}
+              wide={wide}
+              convertToUsdt={convertToUsdt}
+              quoteUsd={convertToUsdt ? rate ?? null : null}
+              quoteSymbol={quoteSymbol}
+            />
+          ))}
+          {asksDisplay.length === 0 ? <p className="muted px-2 py-3 text-center text-xs">Asks kosong</p> : null}
+        </div>
       </div>
       <div className="my-1 flex items-baseline justify-between rounded-md bg-panel-2 px-2 py-2">
         <div>
@@ -319,19 +338,21 @@ export function OkxOrderBook({ book }: { book: OrderBookView }) {
         <p className="muted num text-[13px]">{spread != null ? `Spread ${formatPct(spread)}` : ""}</p>
       </div>
       <div>
-        {bidsFromBest.map((row) => (
-          <DepthRow
-            key={`b-${row.price}`}
-            row={row}
-            side="bid"
-            maxCumulative={maxCumulative}
-            wide={wide}
-            convertToUsdt={convertToUsdt}
-            quoteUsd={convertToUsdt ? rate ?? null : null}
-            quoteSymbol={quoteSymbol}
-          />
-        ))}
-        {bidsFromBest.length === 0 ? <p className="muted px-2 py-3 text-center text-xs">Bids kosong</p> : null}
+        <div className="overflow-y-auto" style={sideScrollStyle}>
+          {bidsFromBest.map((row, index) => (
+            <DepthRow
+              key={`b-${index}`}
+              row={row}
+              side="bid"
+              maxCumulative={maxCumulative}
+              wide={wide}
+              convertToUsdt={convertToUsdt}
+              quoteUsd={convertToUsdt ? rate ?? null : null}
+              quoteSymbol={quoteSymbol}
+            />
+          ))}
+          {bidsFromBest.length === 0 ? <p className="muted px-2 py-3 text-center text-xs">Bids kosong</p> : null}
+        </div>
       </div>
     </div>
   );

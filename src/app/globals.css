@@ -2970,6 +2970,17 @@ table.dex-pop-table.dex-pop-table-skeleton.is-fill {
 .manifest-token-row.is-favorite .sticky-coin {
   box-shadow: inset 2px 0 0 #f5c14a;
 }
+/* Baris market yang dibuka: latar diberi tint biru + garis aksen kiri supaya tidak menyatu
+   dengan latar tabel. Jalan untuk tema gelap maupun terang (pakai color-mix atas var tema). */
+.manifest-markets-cell {
+  background: var(--background);
+}
+.manifest-markets-panel {
+  border-top: 1px solid var(--border);
+  border-bottom: 1px solid var(--border);
+  background: color-mix(in srgb, #4c9aff 6%, var(--panel-2));
+  box-shadow: inset 3px 0 0 color-mix(in srgb, #4c9aff 55%, transparent);
+}
 .manifest-col-menu {
   position: absolute;
   right: 0;

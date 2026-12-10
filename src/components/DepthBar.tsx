@@ -143,9 +143,12 @@ export function DepthBar({
  * Toast pojok kanan atas untuk progres depth.
  * Status bar lama (baris penuh "Depth siap · halaman 1 · 25/25 selesai · update 1 menit lalu")
  * memakan satu baris tinggi tabel; sekarang ringkasannya muncul sebagai toast yang hilang sendiri.
+ * Bisa dipakai lewat DepthContext (tabel utama) atau lewat prop `progress` (halaman Manifest,
+ * yang memakai lookup depth sendiri berbasis tickerId).
  */
-export function DepthStatusToast() {
-  const { progress } = useContext(DepthContext);
+export function DepthStatusToast({ progress: progressOverride }: { progress?: DepthProgress } = {}) {
+  const contextProgress = useContext(DepthContext).progress;
+  const progress = progressOverride ?? contextProgress;
   const [visible, setVisible] = useState(false);
   const hideTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
 

@@ -3,9 +3,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { AlsoOnCell } from "@/components/AlsoOnCell";
 import { AppHeader } from "@/components/AppHeader";
-import { BlacklistPopoverButton, BlacklistRowButton, useCoinBlacklist } from "@/components/BlacklistSettings";
-import { DepthBar, DepthSkeleton } from "@/components/DepthBar";
-import { DexPoolsCell, DexPoolsLogPanel, DexPoolsProvider, useDexPools, type DexTarget } from "@/components/DexPoolsCell";
+import { BanIcon, BlacklistPopoverButton, useCoinBlacklist } from "@/components/BlacklistSettings";
+import { DepthBar, DepthSkeleton, DepthStatusToast, type DepthProgress } from "@/components/DepthBar";
+import { DexPoolsCell, DexPoolsLogButtons, DexPoolsLogPanel, DexPoolsProvider, useDexPools, type DexTarget } from "@/components/DexPoolsCell";
 import { FavoriteStar } from "@/components/FavoriteStar";
 import { useManifestOrderBook } from "@/components/OrderBookModal";
 import { RelativeTime } from "@/components/RelativeTime";
@@ -29,7 +29,6 @@ const MAX_STALE_POLLS = 8;
 
 /** Favorit & blacklist listing Manifest memakai id exchange ini (raw_symbol = base mint). */
 const MANIFEST_EXCHANGE_ID = "manifest";
-const MANIFEST_LISTING = [{ id: MANIFEST_EXCHANGE_ID, name: "Manifest" }];
 const MANIFEST_EXCHANGE_NAMES = { [MANIFEST_EXCHANGE_ID]: "Manifest" };
 
 // ---------- kolom yang bisa disembunyikan (disimpan di localStorage) ----------
@@ -126,6 +125,8 @@ function setDepthError(id: string, stamp: number) {
 
 type ManifestDepthLookup = {
   get: (id: string) => DepthView;
+  /** Progres depth market yang sedang terbuka (untuk toast, pola sama seperti halaman Tabel). */
+  progress: DepthProgress;
   reloadCurrent: () => void;
   reloadOne: (id: string) => void;
 };
@@ -204,6 +205,37 @@ function useManifestDepth(tickerIds: string[], enabled: boolean): ManifestDepthL
     };
   }, [fingerprint, enabled, reloadNonce]);
 
+  const progress = useMemo<DepthProgress>(() => {
+    const ids = fingerprint ? fingerprint.split("\n").filter(Boolean) : [];
+    if (!enabled || ids.length === 0) {
+      return { running: false, page: null, done: 0, total: 0, queued: 0, failed: 0, staleCount: 0, lastUpdated: null };
+    }
+    let done = 0;
+    let failed = 0;
+    let queued = 0;
+    let running = false;
+    let lastUpdated: number | null = null;
+    for (const id of ids) {
+      const loading = loadingRef.current.has(id);
+      if (loading) {
+        queued += 1;
+        running = true;
+      }
+      const entry = readDepth(id);
+      if (!entry) {
+        if (!loading) queued += 1;
+        continue;
+      }
+      if (entry.status === "ok") {
+        done += 1;
+        if (lastUpdated == null || entry.at > lastUpdated) lastUpdated = entry.at;
+      } else if (entry.status === "error") {
+        failed += 1;
+      }
+    }
+    return { running, page: null, done, total: ids.length, queued, failed, staleCount: 0, lastUpdated };
+  }, [enabled, fingerprint, tick]);
+
   const get = useCallback(
     (id: string): DepthView => {
       const hit = readDepth(id);
@@ -231,7 +263,7 @@ function useManifestDepth(tickerIds: string[], enabled: boolean): ManifestDepthL
     setReloadNonce((value) => value + 1);
   }, []);
 
-  return { get, reloadCurrent, reloadOne };
+  return { get, progress, reloadCurrent, reloadOne };
 }
 
 function depthTitle(item: ManifestDepthItem, fmt: (n: number | null | undefined) => string): string {
@@ -412,6 +444,7 @@ export function ManifestPage() {
   const [filters, setFilters] = usePersistedState<ManifestFilters>(FILTERS_KEY, { favoritesOnly: false }, parseFilters);
   const [columnsOpen, setColumnsOpen] = useState(false);
   const columnsRef = useRef<HTMLDivElement>(null);
+  const [dexLogOpen, setDexLogOpen] = useState(false);
   const [favorites, setFavorites] = useState<Set<string>>(() => new Set());
   const [favBanner, setFavBanner] = useState<string | null>(null);
 
@@ -606,10 +639,9 @@ export function ManifestPage() {
 
   const toggleToken = (mint: string) => {
     setExpanded((prev) => {
-      const next = new Set(prev);
-      if (next.has(mint)) next.delete(mint);
-      else next.add(mint);
-      return next;
+      // Mode akordeon: buka satu = tutup yang lain, biar tidak perlu menutup manual satu per satu.
+      if (prev.has(mint)) return new Set();
+      return new Set([mint]);
     });
   };
 
@@ -856,16 +888,13 @@ export function ManifestPage() {
           ) : null}
         </div>
 
-        <p className="mb-3 max-w-4xl text-[12px] leading-snug text-muted">
-          Satu baris per coin (mint dasar), tertutup default — klik untuk melihat kontrak market. Kolom Ada di
-          mencocokkan DB scanner lewat <span className="up font-medium">kontrak Solana</span> (mint sama persis) dan lewat
-          symbol (redup = belum pasti token yang sama, coret = kontrak beda). Gap CEX memakai listing kontrak dulu, baru
-          symbol. Bid/ask/spread di kontrak yang dibuka diambil live dari orderbook resmi. Pair non-USD (mis. quote SOL)
-          ditampilkan dalam USDT; harga asli di bawahnya.
-        </p>
-
         <div className="flex flex-wrap items-center gap-2">
-          <DexPoolsLogPanel enabled={dexEnabled} open />
+          {/* Log DEX + Reload DEX: pola sama seperti halaman Tabel (tombol toggle, panel tertutup default). */}
+          <DexPoolsLogButtons
+            enabled={dexEnabled}
+            logOpen={dexLogOpen}
+            onToggleLog={() => setDexLogOpen((v) => !v)}
+          />
           {depthOn ? (
             <button
               type="button"
@@ -877,6 +906,9 @@ export function ManifestPage() {
             </button>
           ) : null}
         </div>
+        {/* Toast progres depth: pola sama seperti halaman Tabel (DepthStatusToast). */}
+        {depthOn ? <DepthStatusToast progress={depthLookup.progress} /> : null}
+        <DexPoolsLogPanel enabled={dexEnabled} open={dexLogOpen} />
         <div className="tickers-scroll min-h-0 flex-1 overflow-auto">
           <table className="tickers-table w-full min-w-[52rem] border-separate border-spacing-0 text-left">
             <thead>
@@ -1056,6 +1088,7 @@ function TokenBlock({
   const spread = bestSpreadPct(token);
   const tc = columns.token;
   const mc = columns.market;
+  const { addCoin } = useCoinBlacklist();
   const dexContracts = useMemo(() => [{ chain: "SOL", contract: token.baseMint }], [token.baseMint]);
   return (
     <>
@@ -1069,10 +1102,19 @@ function TokenBlock({
         </td>
         <td className="sticky-coin">
           <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
-            <FavoriteStar active={favorite} symbol={token.symbol} onToggle={() => onToggleFavorite(!favorite)} />
-            <span className="text-[13px] font-semibold text-foreground">{token.symbol}</span>
-            <span className="inline-flex" onClick={(event) => event.stopPropagation()}>
-              <BlacklistRowButton coin={token.symbol} listings={MANIFEST_LISTING} />
+            {/* Bintang + ban + nama token satu grup nowrap: selalu sebaris, tombol di kiri nama. */}
+            <span className="inline-flex min-w-0 items-center gap-x-1.5 whitespace-nowrap">
+              <FavoriteStar active={favorite} symbol={token.symbol} onToggle={() => onToggleFavorite(!favorite)} />
+              <button
+                type="button"
+                className="compare-bl-btn"
+                title={`Blacklist ${token.symbol} (sembunyikan dari halaman ini; kelola lewat tombol Blacklist di atas)`}
+                aria-label={`Blacklist ${token.symbol}`}
+                onClick={() => addCoin(token.symbol)}
+              >
+                <BanIcon size={12} />
+              </button>
+              <span className="truncate text-[13px] font-semibold text-foreground">{token.symbol}</span>
             </span>
             <CopyMint mint={token.baseMint} />
           </div>
@@ -1129,8 +1171,8 @@ function TokenBlock({
       </tr>
       {open ? (
         <tr className="manifest-markets-row">
-          <td colSpan={colSpan} className="!bg-background p-0">
-            <div className="border-y border-border bg-panel px-3 py-2 pl-8">
+          <td colSpan={colSpan} className="manifest-markets-cell p-0">
+            <div className="manifest-markets-panel px-3 py-2 pl-8">
               <table className="tickers-table w-full min-w-[60rem] border-separate border-spacing-0 text-left">
                 <thead>
                   <tr>
@@ -1143,12 +1185,19 @@ function TokenBlock({
                     {mc.ask ? <th className="text-right">Ask</th> : null}
                     {mc.spread ? <th className="text-right">Spread</th> : null}
                     {mc.liq ? <th className="text-right" title="liquidity_in_usd dari /tickers resmi (saat ini selalu 0)">Liq</th> : null}
-                    {mc.depth ? <th className="text-right" title="Top 5 level per sisi; hover untuk ±2% dan jumlah level. Tidak di-refresh otomatis — pakai ↻ untuk fetch ulang.">Depth</th> : null}
+                    {mc.depth ? (
+                      <th className="text-left" title="Top 5 level per sisi; hover untuk ±2% dan jumlah level. Tidak di-refresh otomatis — pakai ↻ untuk fetch ulang. Market diurut dari volume 24 jam.">
+                        Depth
+                      </th>
+                    ) : null}
                     {mc.orderbook ? <th>Orderbook</th> : null}
                     {mc.trade ? <th /> : null}
                   </tr>
                 </thead>
                 <tbody>
+                  {/* Urut mengikuti volume 24 jam (default dari manifest.ts, stabil — tidak
+                      bergeser saat depth live masuk). Market dengan book terdalam tetap
+                      terlihat dari angka di kolom Depth. */}
                   {token.markets.map((raw) => {
                     const { market, live } = withLiveBook(raw, getDepth(raw.tickerId));
                     const liveTitle = live ? "Live dari /orderbook resmi" : "Dari /tickers resmi (bisa telat ~1 menit)";
