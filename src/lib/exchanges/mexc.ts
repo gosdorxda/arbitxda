@@ -249,14 +249,18 @@ function resolveMarket(item: MexcSymbol): MarketInfo | null {
   const quote = (item.quoteAsset ?? "").trim().toUpperCase();
   if (!rawSymbol || !base || !quote) return null;
   if (!ALLOWED_QUOTES.has(quote)) return null;
-  if (!isTradingStatus(item.status) || item.isSpotTradingAllowed === false) return null;
+  if (!isTradingStatus(item.status)) return null;
+  // isSpotTradingAllowed=false: order via API ditutup (biasanya pair baru fase
+  // call-auction/assessment atau mau delist) tapi pasar web tetap jalan dan
+  // ticker/depth masih tersedia — pasangi Ourbit, jangan dibuang, tandai saja.
+  const apiClosed = item.isSpotTradingAllowed === false;
   const displayName = (item.fullName ?? "").trim() || null;
   return {
     rawSymbol,
     base,
     quote,
-    active: true,
-    status: String(item.status ?? "1"),
+    active: !apiClosed,
+    status: apiClosed ? "assessment (API order tutup)" : String(item.status ?? "1"),
     isStock: isOfficialStock(item, displayName),
     isLeveraged: LEV_LS_RE.test(base),
     displayName,

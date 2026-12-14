@@ -265,6 +265,32 @@ async function fetchTickers(): Promise<TickerFetchResult> {
   if (skippedQuote > 0) console.log(`[toobit] lewati ${skippedQuote} pair bukan USDT/USD`);
   if (skippedStatus > 0) console.log(`[toobit] lewati ${skippedStatus} pair status bukan TRADING`);
 
+  // Pair web-only (audit 13 Des 2026): ada di ticker tapi TIDAK di exchangeInfo
+  // (~560 pair; sebagian orderbook-nya aktif di web, mis. VERSEUSDT — pola PXP MEXC).
+  // Listing API belum dibuka, tapi harga/depth resmi tersedia. Masukkan supaya tidak
+  // terlewat; pair volume 0 / book kosong tetap ditampilkan sesuai aturan proyek.
+  const seen = new Set(markets.map((m) => m.rawSymbol));
+  let addedWebOnly = 0;
+  for (const rawSymbol of tickerMap.keys()) {
+    if (seen.has(rawSymbol)) continue;
+    const quote = rawSymbol.endsWith("USDT") ? "USDT" : rawSymbol.endsWith("USD") ? "USD" : null;
+    if (!quote) continue;
+    const base = rawSymbol.slice(0, -quote.length);
+    if (!base) continue;
+    markets.push({
+      rawSymbol,
+      base,
+      quote,
+      active: true,
+      status: "web_only (belum di exchangeInfo)",
+      isStock: isTokenizedStock({ base, rawSymbol }),
+      isLeveraged: isLeveragedToken({ base, rawSymbol }),
+      displayName: null,
+    });
+    addedWebOnly += 1;
+  }
+  if (addedWebOnly > 0) console.log(`[toobit] tambah ${addedWebOnly} pair web-only (ada ticker, tidak di exchangeInfo)`);
+
   const fetchedAt = new Date().toISOString();
   const tickers: DerivedTicker[] = markets.map((market) =>
     withDerivedFields(
