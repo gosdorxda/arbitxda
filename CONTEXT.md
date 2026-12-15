@@ -38,11 +38,13 @@ Alur yang benar:
 
 1. Bot / agen mengedit di box, lalu menyalin file ke PC (staging dulu, lalu `Move-Item` ke repo; jangan menimpa `.env`, `node_modules`, `.next`, atau `data\arbit.db`).
 2. User yang commit dan push dari **PC** (GitHub Desktop). Jangan ikutkan `.env` atau database.
-3. User yang update VPS, dengan perintah:
+3. User yang update VPS, dengan perintah (diperbarui 15 Des 2026 — VPS 2GB RAM):
 
 ```bash
-cd /opt/arbit && git pull && npm ci && npm run build && pm2 restart arbit --update-env
+cd /opt/arbit && git pull && npm ci && pm2 stop all && rm -rf .next && NODE_OPTIONS="--max-old-space-size=1024" npx next build --webpack && pm2 start npm --name arbit -- start && pm2 save
 ```
+
+   **Kenapa `--webpack` (15 Des 2026):** build Turbopack di VPS 2GB selalu dibunuh OOM killer meski ada swap 5.6GB — pekerja Turbopack (Rust) tidak tunduk pada `NODE_OPTIONS --max-old-space-size` (limit itu hanya Node/V8). Build webpack dijalankan Node murni yang patuh limit; lebih lambat tapi lolos di RAM kecil. Karena CSS Tailwind v4 sebelumnya hanya diproses lewat rule `@tailwindcss/turbopack` di `next.config.ts` (build webpack lama = UI tanpa style), ditambahkan **`postcss.config.mjs` + devDependency `@tailwindcss/postcss`** — jalur webpack kini meng-compile Tailwind dengan benar (terverifikasi: build webpack PC menghasilkan CSS 78KB berisi `.app-header`/`.flex`, dan build Turbopack tetap normal). Ritual VPS: WAJIB `pm2 stop all` dulu (proses jalan memperebutkan RAM + menyebabkan ChunkLoadError kalau `.next` ditimpa saat server hidup), dan hapus entry pm2 lama kalau dobel (`pm2 delete <id>` — pernah terjadi double "arbit" gara-gara perintah `||` fallback). Jangan pakai `||` di ritual build: pm2 bisa jalan walau build gagal. Penanda build sukses: `ls .next/BUILD_ID` ada.
 
 4. User yang restart `npm run dev` sendiri (laptop/PC). Agen jangan me-restart dev server.
 
